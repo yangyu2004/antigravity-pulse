@@ -43,6 +43,11 @@ function createTestDom({ pathname = '/c/11111111-1111-1111-1111-111111111111' } 
     let rem = part.trim();
     if (!rem) return false;
     if (rem.startsWith('*')) rem = rem.slice(1);
+    const notM = rem.match(/:not\(([^)]+)\)/);
+    if (notM) {
+      if (matchesSimple(el, notM[1])) return false;
+      rem = rem.replace(notM[0], '');
+    }
     const tagM = rem.match(/^([a-zA-Z0-9_-]+)/);
     if (tagM) {
       if (el.localName !== tagM[1].toLowerCase()) return false;
@@ -123,148 +128,162 @@ function createTestDom({ pathname = '/c/11111111-1111-1111-1111-111111111111' } 
       this.el.setAttribute('class', [...s].join(' '));
     }
     toggle(c, force) {
-      const s = new Set(this._list());
-      const has = s.has(c);
-      const next = force !== undefined ? Boolean(force) : !has;
-      if (next) s.add(c); else s.delete(c);
-      this.el.setAttribute('class', [...s].join(' '));
-      return next;
+      const has = this.contains(c);
+      const want = force === undefined ? !has : Boolean(force);
+      if (want) this.add(c);
+      else this.remove(c);
+      return want;
     }
   }
 
-  class MiniNode {
-    constructor(nodeType) {
-      this.nodeType = nodeType;
-      this.parentElement = null;
-      this.parentNode = null;
-    }
-    get isConnected() {
-      let cur = this;
-      while (cur) {
-        if (cur === doc.documentElement) return true;
-        cur = cur.parentNode || cur.parentElement;
-      }
-      return false;
-    }
-    remove() {
-      const p = this.parentNode || this.parentElement;
-      if (p && Array.isArray(p.childNodes)) {
-        const idx = p.childNodes.indexOf(this);
-        if (idx >= 0) p.childNodes.splice(idx, 1);
-      }
-      this.parentNode = null;
-      this.parentElement = null;
-    }
-  }
-
-  class MiniText extends MiniNode {
-    constructor(text = '') {
-      super(3);
-      this.nodeValue = String(text);
-    }
-    get textContent() { return this.nodeValue; }
-    set textContent(v) { this.nodeValue = String(v); }
-  }
-
-  class MiniElement extends MiniNode {
-    constructor(tag = 'div', attrs = {}) {
-      super(1);
+  class MiniElement {
+    constructor(tag, attrs = {}) {
+      this.nodeType = 1;
       this.localName = tag.toLowerCase();
       this.tagName = tag.toUpperCase();
-      this.childNodes = [];
       this.attrs = new Map();
-      this.dataset = new Proxy({}, {
-        get: (_, key) => {
-          const attr = 'data-' + String(key).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
-          return this.attrs.has(attr) ? this.attrs.get(attr) : undefined;
-        },
-        set: (_, key, val) => {
-          const attr = 'data-' + String(key).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
-          this.setAttribute(attr, String(val));
-          return true;
-        },
-      });
-      this.classList = new MiniClassList(this);
+      this.childNodes = [];
+      this.parentElement = null;
       this.hidden = false;
+      this.inert = false;
       this.disabled = false;
-      this.shadowRoot = null;
-      this._rect = { left: 20, top: 20, width: 600, height: 28, right: 620, bottom: 48 };
-      this.scrollWidth = 100;
-      this.clientWidth = 100;
-      this.offsetHeight = 28;
-      this.clientHeight = 28;
-      this.scrollHeight = 28;
-      this._innerHTML = '';
+      this.value = '';
+      this._text = '';
+      this._html = '';
+      this._rect = { left: 150, top: 658, width: 220, height: 28, right: 370, bottom: 686 };
+      this._listeners = new Map();
       this.style = {
         _props: new Map(),
-        setProperty: (k, v) => this.style._props.set(k, v),
-        getPropertyValue: k => this.style._props.get(k) || '',
         cssText: '',
         visibility: '',
+        setProperty(k, v) { this._props.set(k, String(v)); },
+        getPropertyValue(k) { return this._props.get(k) || ''; },
+        removeProperty(k) { this._props.delete(k); },
       };
-      for (const [k, v] of Object.entries(attrs)) {
-        if (v !== undefined && v !== null) this.setAttribute(k, v);
-      }
-    }
-    get children() { return this.childNodes.filter(c => c.nodeType === 1); }
-    get childElementCount() { return this.children.length; }
-    get firstChild() { return this.childNodes[0] || null; }
-    get nextSibling() {
-      const p = this.parentNode || this.parentElement;
-      if (!p) return null;
-      const idx = p.childNodes.indexOf(this);
-      return idx >= 0 && idx + 1 < p.childNodes.length ? p.childNodes[idx + 1] : null;
-    }
-    get previousElementSibling() {
-      const p = this.parentNode || this.parentElement;
-      if (!p) return null;
-      const els = p.children;
-      const idx = els.indexOf(this);
-      return idx > 0 ? els[idx - 1] : null;
-    }
-    insertBefore(newNode, refNode) {
-      newNode.remove?.();
-      newNode.parentNode = this;
-      newNode.parentElement = this.nodeType === 1 ? this : null;
-      if (!refNode) {
-        this.childNodes.push(newNode);
-        return newNode;
-      }
-      const idx = this.childNodes.indexOf(refNode);
-      if (idx >= 0) this.childNodes.splice(idx, 0, newNode);
-      else this.childNodes.push(newNode);
-      return newNode;
+      this.classList = new MiniClassList(this);
+      this.dataset = new Proxy({}, {
+        get: (_, k) => this.getAttribute('data-' + String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase())) ?? undefined,
+        set: (_, k, v) => { this.setAttribute('data-' + String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase()), String(v)); return true; },
+        deleteProperty: (_, k) => { this.removeAttribute('data-' + String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase())); return true; },
+      });
+      for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
     }
     get id() { return this.getAttribute('id') || ''; }
     set id(v) { this.setAttribute('id', v); }
     get className() { return this.getAttribute('class') || ''; }
     set className(v) { this.setAttribute('class', v); }
-    get attributes() {
-      return Array.from(this.attrs.entries()).map(([name, value]) => ({ name, value }));
+    get children() { return this.childNodes.filter(c => c.nodeType === 1); }
+    get childElementCount() { return this.children.length; }
+    get previousElementSibling() {
+      if (!this.parentElement) return null;
+      const sibs = this.parentElement.children;
+      const i = sibs.indexOf(this);
+      return i > 0 ? sibs[i - 1] : null;
+    }
+    get nextSibling() {
+      if (!this.parentElement) return null;
+      const sibs = this.parentElement.childNodes;
+      const i = sibs.indexOf(this);
+      return i >= 0 && i + 1 < sibs.length ? sibs[i + 1] : null;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement || cur === doc.body || cur._isShadowRoot) return true;
+        cur = cur.parentElement;
+      }
+      return false;
     }
     get textContent() {
-      return this.childNodes.map(c => c.textContent || '').join('');
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent).join('');
+      return this._text;
     }
-    set textContent(v) {
-      this.childNodes = v ? [new MiniText(v)] : [];
-      if (this.childNodes[0]) {
-        this.childNodes[0].parentNode = this;
-        this.childNodes[0].parentElement = this.nodeType === 1 ? this : null;
-      }
-    }
-    get innerHTML() { return this._innerHTML; }
+    set textContent(v) { this.childNodes = []; this._text = String(v); }
+    get innerHTML() { return this._html; }
     set innerHTML(v) {
-      this._innerHTML = String(v || '');
-      this._applyMarkup?.(this._innerHTML);
+      this._html = String(v);
+      this._applyMarkup(this._html);
     }
     _applyMarkup(html) {
       this.childNodes = [];
-      if (html.includes('class="ic-step')) {
-        for (const m of html.matchAll(/class="ic-step\s+([^"]+)"\s+data-step-id="(\d+)"[\s\S]*?<span class="ic-title">([^<]*)<\/span>/g)) {
-          const step = new MiniElement('div', { class: `ic-step ${m[1]}`, 'data-step-id': m[2] });
-          step.textContent = m[3];
-          this.append(step);
+      if (html.includes('data-card="todos"')) {
+        const bar = new MiniElement('div', { class: 'bar' });
+        for (const card of ['speed', 'cache', 'context', 'todos']) {
+          const c = new MiniElement('button', { class: 'chip', 'data-card': card });
+          if (card === 'todos') {
+            c.id = 'todo-chip';
+            c.hidden = true;
+            c.append(new MiniElement('strong', { id: 'todo-count' }));
+          }
+          bar.append(c);
         }
+        this.append(bar);
+        const todosCard = new MiniElement('section', { class: 'card todos-card', id: 'todos-card' });
+        todosCard.hidden = true;
+        const heading = new MiniElement('div', { class: 'heading' });
+        todosCard.append(heading);
+        for (const [tag, id, attrs] of [
+          ['span', 'todo-summary', {}],
+          ['button', 'todo-refresh-btn', { class: 'refresh' }],
+          ['button', 'todo-close-btn', { class: 'todo-close' }],
+          ['input', 'todo-input', { class: 'todo-input' }],
+          ['button', 'todo-add-btn', { class: 'todo-add-btn' }],
+          ['input', 'todo-group-input', { class: 'todo-group-input' }],
+          ['datalist', 'todo-group-datalist', {}],
+          ['button', 'todo-prio-btn', { class: 'todo-prio-toggle', 'data-priority': 'normal' }],
+          ['button', 'todo-tab-active', { class: 'todo-tab', 'data-todo-filter': 'active' }],
+          ['button', 'todo-tab-all', { class: 'todo-tab', 'data-todo-filter': 'all' }],
+          ['button', 'todo-tab-done', { class: 'todo-tab', 'data-todo-filter': 'done' }],
+          ['div', 'todo-group-bar', { class: 'todo-groups' }],
+          ['p', 'todo-error', { class: 'todo-error' }],
+          ['div', 'todo-list', { class: 'todo-list' }],
+          ['button', 'todo-extract-btn', { class: 'todo-extract-btn' }],
+          ['button', 'todo-clear-done-btn', { class: 'todo-clear-btn' }],
+        ]) {
+          const el = new MiniElement(tag, { id, ...attrs });
+          if (['todo-group-bar', 'todo-error', 'todo-clear-done-btn'].includes(id)) el.hidden = true;
+          todosCard.append(el);
+        }
+        this.append(todosCard);
+        for (const id of ['dot', 'tps', 'session-tps', 'latest-tps', 'samples', 'model-time', 'tool-time', 'ttft', 'tokens', 'rate-note', 'cache-rate', 'cache-detail-rate', 'cache-total', 'cache-coverage', 'cache-read', 'cache-miss', 'cache-write', 'cache-output', 'cache-write-row', 'task-own-row', 'task-subagents-row', 'task-subagents-label', 'cache-note', 'usage-today', 'usage-month', 'context-percent', 'context-ring', 'context-summary', 'context-tokens', 'context-model', 'context-fill', 'group-trigger', 'group-menu', 'five-balance', 'five-fill', 'five-track', 'five-reset', 'five-countdown', 'five-note', 'week-balance', 'week-fill', 'week-track', 'week-reset', 'week-countdown', 'week-note', 'usage-today-label', 'usage-month-label', 'usage-open-label', 'speed-card', 'cache-card', 'context-card']) {
+          const el = new MiniElement('div', { id });
+          if (id.endsWith('-card')) { el.className = 'card'; el.hidden = true; }
+          this.append(el);
+        }
+        return;
+      }
+      if (html.includes('todo-item') && html.includes('data-todo-id')) {
+        for (const m of html.matchAll(/<div class="(todo-item(?:\s+done|\s+editing)?)" data-todo-id="([^"]+)">([\s\S]*?)(?=<div class="todo-item(?:\s+done|\s+editing)?" data-todo-id=|$)/g)) {
+          const item = new MiniElement('div', { class: m[1], 'data-todo-id': m[2] });
+          const titleM = m[3].match(/<div class="todo-item-title">([^<]*)<\/div>/);
+          if (titleM) {
+            const tEl = new MiniElement('div', { class: 'todo-item-title' });
+            tEl.textContent = titleM[1];
+            item.append(tEl);
+          }
+          for (const bm of m[3].matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)) {
+            const btn = new MiniElement('button');
+            for (const am of bm[1].matchAll(/([a-zA-Z0-9_-]+)="([^"]*)"/g)) btn.setAttribute(am[1], am[2]);
+            btn.textContent = bm[2].replace(/<[^>]+>/g, '');
+            item.append(btn);
+          }
+          this.append(item);
+        }
+        return;
+      }
+      if (html.includes('todo-group-pill')) {
+        for (const m of html.matchAll(/<button[^>]*data-todo-group="([^"]+)"[^>]*aria-pressed="([^"]+)"[^>]*>([^<]*)<\/button>/g)) {
+          const b = new MiniElement('button', { class: 'todo-group-pill', 'data-todo-group': m[1], 'aria-pressed': m[2] });
+          b.textContent = m[3];
+          this.append(b);
+        }
+        return;
+      }
+      if (html.includes('todo-empty')) {
+        const emptyM = html.match(/<div class="todo-empty">([^<]*)<\/div>/);
+        const d = new MiniElement('div', { class: 'todo-empty' });
+        d.textContent = emptyM ? emptyM[1] : '';
+        this.append(d);
         return;
       }
       if (html.includes('guide-heading')) {
@@ -280,24 +299,10 @@ function createTestDom({ pathname = '/c/11111111-1111-1111-1111-111111111111' } 
         this.append(h, go, gc, gsn);
         return;
       }
-      if (html.includes('chip')) {
-        const bar = new MiniElement('div', { class: 'bar' });
-        for (const card of ['speed', 'cache', 'context', 'task-progress']) {
-          const c = new MiniElement('button', { class: 'chip', 'data-card': card });
-          if (card === 'task-progress') c.id = 'task-chip';
-          bar.append(c);
-        }
-        this.append(bar);
-        for (const id of ['dot', 'tps', 'session-tps', 'latest-tps', 'samples', 'model-time', 'tool-time', 'ttft', 'tokens', 'rate-note', 'cache-rate', 'cache-detail-rate', 'cache-total', 'cache-coverage', 'cache-read', 'cache-miss', 'cache-write', 'cache-output', 'cache-write-row', 'task-own-row', 'task-subagents-row', 'task-subagents-label', 'cache-note', 'usage-today', 'usage-month', 'context-percent', 'context-ring', 'context-summary', 'context-tokens', 'context-model', 'context-fill', 'task-indicator', 'task-percent-badge', 'task-title-snippet', 'tp-gauge-percent', 'tp-ring-fill', 'tp-status-badge', 'tp-elapsed', 'tp-headline', 'tp-track-fill', 'tp-reinvoke-btn', 'tp-stalled-banner', 'tp-stalled-text', 'tp-objective', 'tp-source-tag', 'tp-steps-list', 'tp-task-log', 'group-trigger', 'group-menu', 'five-balance', 'five-fill', 'five-track', 'five-reset', 'five-countdown', 'five-note', 'week-balance', 'week-fill', 'week-track', 'week-reset', 'week-countdown', 'week-note', 'usage-today-label', 'usage-month-label', 'usage-open-label']) {
-          this.append(new MiniElement('div', { id }));
-        }
-        return;
-      }
       for (const m of html.matchAll(/id="([^"]+)"/g)) {
         this.append(new MiniElement('div', { id: m[1] }));
       }
     }
-    get innerText() { return this.textContent; }
     setAttribute(k, v) {
       this.attrs.set(k, String(v));
       if (k === 'hidden') this.hidden = true;
@@ -310,72 +315,48 @@ function createTestDom({ pathname = '/c/11111111-1111-1111-1111-111111111111' } 
     }
     append(...nodes) {
       for (const n of nodes) {
-        if (n && n._html) {
-          if (n._html.includes('guide-heading') && !this.querySelector?.('.guide-heading')) {
-            const h = new MiniElement('div', { class: 'guide-heading' });
-            const st = new MiniElement('strong');
-            const sp = new MiniElement('span');
-            st.append(sp); h.append(st);
-            const go = new MiniElement('div', { id: 'guide-open' });
-            const hs = new MiniElement('span', { lang: 'zh-CN' });
-            go.append(hs);
-            const gc = new MiniElement('button', { id: 'guide-close' });
-            const gsn = new MiniElement('div', { id: 'guide-save-note' });
-            this.append(h, go, gc, gsn);
-          }
-          for (const m of n._html.matchAll(/id="([^"]+)"/g)) {
-            if (!doc.getElementById(m[1])) {
-              this.append(new MiniElement('div', { id: m[1] }));
-            }
-          }
-          continue;
-        }
-        const node = typeof n === 'string' ? new MiniText(n) : n;
-        node.remove?.();
-        node.parentNode = this;
-        node.parentElement = this.nodeType === 1 ? this : null;
-        this.childNodes.push(node);
+        if (n.parentElement) n.remove();
+        n.parentElement = this;
+        this.childNodes.push(n);
       }
     }
     prepend(...nodes) {
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        const n = nodes[i];
-        const node = typeof n === 'string' ? new MiniText(n) : n;
-        node.remove?.();
-        node.parentNode = this;
-        node.parentElement = this.nodeType === 1 ? this : null;
-        this.childNodes.unshift(node);
+      for (const n of [...nodes].reverse()) {
+        if (n.parentElement) n.remove();
+        n.parentElement = this;
+        this.childNodes.unshift(n);
       }
     }
-    before(...nodes) {
-      const p = this.parentNode || this.parentElement;
-      if (!p) return;
-      const idx = p.childNodes.indexOf(this);
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
-        node.remove?.();
-        node.parentNode = p;
-        node.parentElement = p.nodeType === 1 ? p : null;
-        p.childNodes.splice(idx + i, 0, node);
-      }
+    insertBefore(newNode, refNode) {
+      if (newNode.parentElement) newNode.remove();
+      newNode.parentElement = this;
+      const idx = refNode ? this.childNodes.indexOf(refNode) : -1;
+      if (idx === -1) this.childNodes.push(newNode);
+      else this.childNodes.splice(idx, 0, newNode);
+      return newNode;
     }
     after(...nodes) {
-      const p = this.parentNode || this.parentElement;
-      if (!p) return;
-      const idx = p.childNodes.indexOf(this);
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
-        node.remove?.();
-        node.parentNode = p;
-        node.parentElement = p.nodeType === 1 ? p : null;
-        p.childNodes.splice(idx + 1 + i, 0, node);
+      if (!this.parentElement) return;
+      const sibs = this.parentElement.childNodes;
+      let idx = sibs.indexOf(this);
+      for (const n of nodes) {
+        if (n.parentElement) n.remove();
+        n.parentElement = this.parentElement;
+        idx = sibs.indexOf(this) + 1;
+        sibs.splice(idx, 0, n);
       }
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const i = this.parentElement.childNodes.indexOf(this);
+      if (i !== -1) this.parentElement.childNodes.splice(i, 1);
+      this.parentElement = null;
     }
     contains(other) {
       let cur = other;
       while (cur) {
         if (cur === this) return true;
-        cur = cur.parentNode || cur.parentElement;
+        cur = cur.parentElement;
       }
       return false;
     }
@@ -390,8 +371,8 @@ function createTestDom({ pathname = '/c/11111111-1111-1111-1111-111111111111' } 
     }
     querySelectorAll(sel) {
       const out = [];
-      const walk = root => {
-        for (const c of root.children) {
+      const walk = n => {
+        for (const c of n.children) {
           if (matchesSelector(c, sel, this)) out.push(c);
           walk(c);
         }
@@ -400,143 +381,132 @@ function createTestDom({ pathname = '/c/11111111-1111-1111-1111-111111111111' } 
       return out;
     }
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-    getClientRects() { return this.hidden ? [] : [this._rect]; }
-    getBoundingClientRect() { return this._rect; }
-    getContext() { return null; }
-    addEventListener() {}
-    removeEventListener() {}
-    animate() { return { cancel() {} }; }
+    getElementById(id) { return this.querySelector(`#${id}`); }
+    getBoundingClientRect() { return { ...this._rect }; }
+    getClientRects() { return this.hidden ? [] : [this.getBoundingClientRect()]; }
+    get scrollWidth() { return this._rect.width; }
+    get clientWidth() { return this._rect.width; }
+    get scrollHeight() { return 180; }
+    get offsetHeight() { return 180; }
+    get clientHeight() { return 180; }
     attachShadow() {
-      const sr = new ShadowRoot();
+      const sr = new MiniElement('shadow-root');
+      sr._isShadowRoot = true;
+      sr.host = this;
       this.shadowRoot = sr;
       return sr;
     }
-  }
-
-  class ShadowRoot extends MiniElement {
-    constructor() {
-      super('#shadow-root');
-      this.nodeType = 11;
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
     }
-    getElementById(id) {
-      if (this.attrs.get('id') === id) return this;
-      const walk = root => {
-        for (const c of root.children) {
-          if (c.id === id) return c;
-          const found = walk(c);
-          if (found) return found;
-        }
-        return null;
+    removeEventListener(type, fn) {
+      const arr = this._listeners.get(type);
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    }
+    dispatchEvent(event) {
+      const ev = {
+        bubbles: true,
+        cancelable: true,
+        target: this,
+        currentTarget: this,
+        defaultPrevented: false,
+        _stopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this._stopped = true; },
+        composedPath() {
+          const path = [];
+          let cur = this.target;
+          while (cur) {
+            path.push(cur);
+            cur = cur.parentElement || cur.host || null;
+          }
+          return path;
+        },
+        ...event,
       };
-      if (this._parsedElements) {
-        for (const el of this._parsedElements) {
-          if (el.id === id) return el;
-        }
+      let cur = this;
+      while (cur) {
+        ev.currentTarget = cur;
+        for (const fn of [...(cur._listeners?.get(ev.type) || [])]) fn(ev);
+        if (ev._stopped || !ev.bubbles) break;
+        cur = cur.parentElement || cur.host || null;
       }
-      return walk(this);
+      return !ev.defaultPrevented;
     }
+    click() { this.dispatchEvent({ type: 'click', bubbles: true }); }
+    focus() { doc.activeElement = this; }
+    getContext() { return null; }
   }
 
-  const docEl = new MiniElement('html');
-  const body = new MiniElement('body');
-  docEl.append(body);
   const doc = {
+    documentElement: new MiniElement('html'),
+    body: new MiniElement('body'),
     readyState: 'complete',
     hidden: false,
-    documentElement: docEl,
-    body,
     activeElement: null,
+    _listeners: new Map(),
     createElement: tag => new MiniElement(tag),
-    createRange: () => ({
-      createContextualFragment: html => ({ nodeType: 11, _html: String(html) }),
-      selectNodeContents() {},
-      getClientRects: () => [{ width: 40, height: 14 }],
-    }),
-    createTreeWalker(rootNode) {
-      const queue = [];
-      const collect = n => {
-        for (const c of n.childNodes || []) {
-          if (c.nodeType === 3) queue.push(c);
-          else if (c.nodeType === 1) collect(c);
-        }
-      };
-      collect(rootNode);
-      let idx = 0;
-      return { nextNode: () => (idx < queue.length ? queue[idx++] : null) };
+    createRange: () => ({ selectNodeContents() {}, collapse() {} }),
+    getElementById(id) { return this.body.getElementById(id); },
+    querySelector(sel) { return this.body.querySelector(sel); },
+    querySelectorAll(sel) { return this.body.querySelectorAll(sel); },
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
     },
-    getElementById: id => docEl.querySelector('#' + id),
-    querySelector: sel => docEl.querySelector(sel),
-    querySelectorAll: sel => docEl.querySelectorAll(sel),
-    addEventListener() {},
-    removeEventListener() {},
+    removeEventListener(type, fn) {
+      const arr = this._listeners.get(type);
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    execCommand: () => false,
   };
-  ShadowRoot.prototype.querySelector = MiniElement.prototype.querySelector;
-  ShadowRoot.prototype.querySelectorAll = MiniElement.prototype.querySelectorAll;
-  ShadowRoot.prototype.getElementById = ShadowRoot.prototype.getElementById;
+  doc.documentElement.append(doc.body);
 
-  function makeComposer(withModelSelector = true, withSubagentBadge = false) {
-    const box = new MiniElement('section', { 'data-testid': 'agent-input-box' });
-    box._rect = { left: 20, top: 20, width: 600, height: 80, right: 620, bottom: 100 };
+  function makeComposer() {
+    const box = new MiniElement('div', { 'data-testid': 'agent-input-box' });
+    box._rect = { left: 10, top: 600, width: 900, height: 96, right: 910, bottom: 696 };
     const editor = new MiniElement('div', { role: 'textbox', contenteditable: 'true' });
-    editor._rect = { left: 20, top: 20, width: 600, height: 40, right: 620, bottom: 60 };
-    const actions = new MiniElement('div', { class: 'actions' });
-    actions._rect = { left: 20, top: 64, width: 600, height: 32, right: 620, bottom: 96 };
-    const left = new MiniElement('div', { class: 'left' });
-    left._rect = { left: 20, top: 64, width: 120, height: 28, right: 140, bottom: 92 };
-    if (withModelSelector) {
-      const model = new MiniElement('button', { 'data-testid': 'model-selector-trigger' });
-      model.textContent = 'Gemini 4';
-      model._rect = { left: 20, top: 64, width: 100, height: 28, right: 120, bottom: 92 };
-      left.append(model);
-    } else if (withSubagentBadge) {
-      const badge = new MiniElement('div', { class: 'badge' });
-      badge._rect = { left: 20, top: 64, width: 110, height: 28, right: 130, bottom: 92 };
-      const svg = new MiniElement('svg');
-      svg._rect = { left: 22, top: 70, width: 14, height: 14, right: 36, bottom: 84 };
-      const sp = new MiniElement('span');
-      sp.textContent = 'Side Question';
-      badge.append(svg, sp);
-      left.append(badge);
-    }
-    const right = new MiniElement('div', { class: 'right' });
-    right._rect = { left: 540, top: 64, width: 60, height: 28, right: 600, bottom: 92 };
-    const send = new MiniElement('button', { 'data-testid': 'send-button' });
-    send._rect = { left: 560, top: 64, width: 30, height: 28, right: 590, bottom: 92 };
-    right.append(send);
-    actions.append(left, right);
-    box.append(editor, actions);
-    return { box, editor };
+    editor._rect = { left: 16, top: 608, width: 880, height: 42, right: 896, bottom: 650 };
+    const row = new MiniElement('div');
+    row._rect = { left: 16, top: 656, width: 880, height: 32, right: 896, bottom: 688 };
+    const branch = new MiniElement('div');
+    branch._rect = { left: 16, top: 658, width: 120, height: 28, right: 136, bottom: 686 };
+    const model = new MiniElement('button', { 'data-testid': 'model-selector-trigger', 'aria-label': 'Select model, current: Gemini' });
+    model._rect = { left: 16, top: 658, width: 110, height: 28, right: 126, bottom: 686 };
+    model.textContent = 'Gemini';
+    branch.append(model);
+    const sendBtn = new MiniElement('button', { 'data-testid': 'input-send-button', 'aria-label': 'Send' });
+    sendBtn._rect = { left: 860, top: 658, width: 28, height: 28, right: 888, bottom: 686 };
+    row.append(branch, sendBtn);
+    box.append(editor, row);
+    return { box, editor, row, branch, model, sendBtn };
   }
 
-  function makeResponse() {
-    const resp = new MiniElement('div', { 'data-testid': 'agent-response' });
-    const sr = new MiniElement('h6');
-    const stepList = new MiniElement('div', { 'data-step-list': 'true' });
-    const stepBlock = new MiniElement('div', { class: 'relative' });
-    stepBlock.textContent = 'Running step';
-    stepList.append(stepBlock);
-    resp.append(sr, stepList);
-    return { resp, stepList };
-  }
-
-  return { doc, MiniElement, makeComposer, makeResponse, pathname };
+  return { doc, MiniElement, makeComposer, pathname };
 }
 
 async function withMockBrowser(setup, run) {
   const prev = {
     window: globalThis.window,
     document: globalThis.document,
+    location: globalThis.location,
+    innerWidth: globalThis.innerWidth,
+    innerHeight: globalThis.innerHeight,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    NodeFilter: globalThis.NodeFilter,
     getComputedStyle: globalThis.getComputedStyle,
     requestAnimationFrame: globalThis.requestAnimationFrame,
     MutationObserver: globalThis.MutationObserver,
     ResizeObserver: globalThis.ResizeObserver,
     matchMedia: globalThis.matchMedia,
-    HTMLElement: globalThis.HTMLElement,
-    Node: globalThis.Node,
-    NodeFilter: globalThis.NodeFilter,
-    location: globalThis.location,
-    innerWidth: globalThis.innerWidth,
-    innerHeight: globalThis.innerHeight,
+    InputEvent: globalThis.InputEvent,
+    KeyboardEvent: globalThis.KeyboardEvent,
     setInterval: globalThis.setInterval,
     clearInterval: globalThis.clearInterval,
   };
@@ -553,7 +523,7 @@ async function withMockBrowser(setup, run) {
     timers.delete(id);
     return origClearInterval(id);
   };
-  const { doc, MiniElement, makeComposer, makeResponse, pathname } = setup();
+  const { doc, MiniElement, makeComposer, pathname } = setup();
   doc.elementFromPoint = () => null;
   const win = {
     location: { pathname, origin: 'https://127.0.0.1:53391' },
@@ -561,6 +531,7 @@ async function withMockBrowser(setup, run) {
     __agPulseThemeFactory: createTheme,
     innerWidth: 1440,
     innerHeight: 900,
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     addEventListener() {},
     removeEventListener() {},
@@ -590,8 +561,10 @@ async function withMockBrowser(setup, run) {
   globalThis.MutationObserver = class { observe() {} disconnect() {} };
   globalThis.ResizeObserver = class { observe() {} disconnect() {} };
   globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  globalThis.InputEvent = class { constructor(type, init = {}) { Object.assign(this, { type, ...init }); } };
+  globalThis.KeyboardEvent = class { constructor(type, init = {}) { Object.assign(this, { type, ...init }); } };
   try {
-    await run({ win, doc, MiniElement, makeComposer, makeResponse });
+    await run({ win, doc, MiniElement, makeComposer });
   } finally {
     try { win.__agPulseDispose?.(); } catch {}
     for (const id of timers) origClearInterval(id);
@@ -602,414 +575,16 @@ async function withMockBrowser(setup, run) {
   }
 }
 
-test('split /btw side-question-tab-conversation renders its own inline card while focus remains in main view', async () => {
-  const mainId = '11111111-1111-1111-1111-111111111111';
-  const sideId = '22222222-2222-2222-2222-222222222222';
-  const calls = [];
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${mainId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const mainView = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': mainId });
-    const mainResp = makeResponse();
-    const mainComp = makeComposer(true);
-    mainView.append(mainResp.resp, mainComp.box);
-
-    const sideContent = new MiniElement('div', { 'data-testid': 'side-question-tab-content' });
-    const sideConv = new MiniElement('div', { 'data-testid': 'side-question-tab-conversation', 'data-cascade-id': sideId });
-    const sideResp = makeResponse();
-    sideConv.append(sideResp.resp);
-    const sideCompWrap = new MiniElement('div', { 'data-testid': 'side-question-tab-composer' });
-    const sideComp = makeComposer(false, false);
-    sideCompWrap.append(sideComp.box);
-    sideContent.append(sideConv, sideCompWrap);
-
-    doc.body.append(mainView, sideContent);
-    doc.activeElement = mainComp.editor;
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async input => {
-        calls.push(input);
-        return {
-          connection: 'live',
-          groups: [],
-          speed: null,
-          taskProgress: {
-            status: 'completed',
-            progressPercent: 100,
-            turnStepIdx: 10,
-            showInlineCard: false,
-            steps: [],
-          },
-          auxTaskProgress: {
-            [sideId]: {
-              status: 'running',
-              progressPercent: 50,
-              turnStepIdx: 11,
-              showInlineCard: true,
-              steps: [
-                { id: 1, title: '读取 task-186.log', status: 'completed', percent: 100 },
-                { id: 2, title: '查看重导视频状态', status: 'running', percent: 50 },
-              ],
-            },
-          },
-        };
-      },
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-
-    assert.ok(calls.length >= 1);
-    assert.equal(calls[0].conversationId, mainId);
-    assert.deepEqual(calls[0].extraConversationIds, [sideId]);
-    const mainCard = mainResp.stepList.querySelector('.ag-pulse-inline-chat-host');
-    const sideCard = sideResp.stepList.querySelector('.ag-pulse-inline-chat-host');
-    assert.equal(mainCard, null, 'Idle main view with showInlineCard=false must not show a card');
-    assert.ok(sideCard, 'Side-question tab conversation must render its own Claude inline step card');
-    const icList = sideCard.shadowRoot.getElementById('ic-list');
-    assert.equal(icList.children.length, 2, 'Side-question card must contain both rendered steps');
-    assert.match(icList.children[0].textContent, /读取 task-186\.log/);
-  });
-});
-
-test('focused side-question-tab-composer resolves sibling sideId (not main route ID) even with hideModelSelector=true', async () => {
-  const mainId = '11111111-1111-1111-1111-111111111111';
-  const sideId = '22222222-2222-2222-2222-222222222222';
-  const calls = [];
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${mainId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const sideContent = new MiniElement('div', { 'data-testid': 'side-question-tab-content' });
-    const sideConv = new MiniElement('div', { 'data-testid': 'side-question-tab-conversation', 'data-cascade-id': sideId });
-    const sideResp = makeResponse();
-    sideConv.append(sideResp.resp);
-    const sideCompWrap = new MiniElement('div', { 'data-testid': 'side-question-tab-composer' });
-    const sideComp = makeComposer(false, true);
-    sideCompWrap.append(sideComp.box);
-    sideContent.append(sideConv, sideCompWrap);
-
-    doc.body.append(sideContent);
-    doc.activeElement = sideComp.editor;
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async input => {
-        calls.push(input);
-        return {
-          connection: 'live',
-          groups: [],
-          speed: null,
-          taskProgress: {
-            status: 'completed',
-            progressPercent: 100,
-            turnStepIdx: 194,
-            showInlineCard: true,
-            steps: [
-              { id: 1, title: '第一步', status: 'completed', percent: 100 },
-              { id: 2, title: '第二步', status: 'completed', percent: 100 },
-            ],
-          },
-        };
-      },
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-
-    assert.ok(calls.length >= 1);
-    assert.equal(calls[0].conversationId, sideId, 'Must bind to sibling side-question conversation ID rather than main route ID');
-    const sideCard = sideResp.stepList.querySelector('.ag-pulse-inline-chat-host');
-    assert.ok(sideCard, 'Focused side-question tab must render inline step card');
-  });
-});
-
-test('full-view /btw conversation without model selector or badge still renders inline step card', async () => {
-  const sideId = '33333333-3333-3333-3333-333333333333';
-  const calls = [];
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${sideId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': sideId });
-    const resp = makeResponse();
-    // hideModelSelector=true and no subagent badge -> findComposer returns null
-    const comp = makeComposer(false, false);
-    view.append(resp.resp, comp.box);
-    doc.body.append(view);
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async input => {
-        calls.push(input);
-        return {
-          connection: 'live',
-          groups: [],
-          speed: null,
-          taskProgress: {
-            status: 'running',
-            progressPercent: 50,
-            turnStepIdx: 4,
-            showInlineCard: true,
-            steps: [
-              { id: 1, title: '读取日志', status: 'completed', percent: 100 },
-              { id: 2, title: '整理输出', status: 'running', percent: 50 },
-            ],
-          },
-        };
-      },
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-
-    assert.ok(calls.length >= 1, 'Card-only polling fallback must request metrics for visible conversation-view');
-    assert.equal(calls[0].conversationId, sideId);
-    assert.ok(resp.stepList.querySelector('.ag-pulse-inline-chat-host'), 'Inline card must still appear in full-view /btw even when composer has no model selector');
-  });
-});
-
-test('genuine subagent-tab-conversation continues to isolate and suppress inline chat card', async () => {
-  const mainId = '11111111-1111-1111-1111-111111111111';
-  const subId = '44444444-4444-4444-4444-444444444444';
-  const calls = [];
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${mainId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const mainView = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': mainId });
-    const mainIndicator = new MiniElement('span');
-    mainIndicator.textContent = '2 subagents running';
-    mainView.append(mainIndicator);
-    const aux = new MiniElement('div', { 'data-aux-pane-open': 'true' });
-    const subConv = new MiniElement('div', { 'data-testid': 'subagent-tab-conversation', 'data-cascade-id': subId });
-    const subResp = makeResponse();
-    subConv.append(subResp.resp);
-    const subComp = makeComposer(false, true);
-    aux.append(subConv, subComp.box);
-    doc.body.append(mainView, aux);
-    doc.activeElement = subComp.editor;
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async input => {
-        calls.push(input);
-        return {
-          connection: 'live',
-          groups: [],
-          speed: null,
-          taskProgress: {
-            status: 'running',
-            progressPercent: 50,
-            turnStepIdx: 2,
-            showInlineCard: true,
-            steps: [
-              { id: 1, title: 'Step 1', status: 'completed', percent: 100 },
-              { id: 2, title: 'Step 2', status: 'running', percent: 50 },
-            ],
-          },
-        };
-      },
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-
-    assert.ok(calls.length >= 1);
-    assert.equal(calls[0].conversationId, subId);
-    assert.equal(calls[0].domRunningSubagents, undefined, 'Focused subagent sidebar must not count main-view subagent indicators');
-    assert.equal(subResp.stepList.querySelector('.ag-pulse-inline-chat-host'), null, 'Genuine subagent sidebar tab must not render inline chat card');
-  });
-});
-
-test('missing auxTaskProgress clears stale inline card in split /btw pane', async () => {
-  const mainId = '11111111-1111-1111-1111-111111111111';
-  const sideId = '22222222-2222-2222-2222-222222222222';
-  let omitAux = false;
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${mainId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const mainView = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': mainId });
-    const mainComp = makeComposer(true);
-    mainView.append(mainComp.box);
-
-    const sideContent = new MiniElement('div', { 'data-testid': 'side-question-tab-content' });
-    const sideConv = new MiniElement('div', { 'data-testid': 'side-question-tab-conversation', 'data-cascade-id': sideId });
-    const sideResp = makeResponse();
-    sideConv.append(sideResp.resp);
-    const sideCompWrap = new MiniElement('div', { 'data-testid': 'side-question-tab-composer' });
-    sideCompWrap.append(makeComposer(false, false).box);
-    sideContent.append(sideConv, sideCompWrap);
-
-    doc.body.append(mainView, sideContent);
-    doc.activeElement = mainComp.editor;
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async () => ({
-        connection: 'live',
-        groups: [],
-        speed: null,
-        taskProgress: { status: 'idle', progressPercent: 0, turnStepIdx: 1, showInlineCard: false, steps: [] },
-        ...(omitAux ? {} : {
-          auxTaskProgress: {
-            [sideId]: {
-              status: 'running',
-              progressPercent: 50,
-              turnStepIdx: 2,
-              showInlineCard: true,
-              steps: [
-                { id: 1, title: '第一步', status: 'completed', percent: 100 },
-                { id: 2, title: '第二步', status: 'running', percent: 50 },
-              ],
-            },
-          },
-        }),
-      }),
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-    assert.ok(sideResp.stepList.querySelector('.ag-pulse-inline-chat-host'), 'Initial aux card must render');
-
-    omitAux = true;
-    await new Promise(r => setTimeout(r, 1300));
-    assert.equal(Boolean(sideResp.stepList.querySelector('.ag-pulse-inline-chat-host')), false, 'Stale aux card must be cleared when auxTaskProgress is absent');
-  });
-});
-
-test('new turn removes unfinished inline card stuck on previous response while keeping completed recap', async () => {
-  const convId = '33333333-3333-3333-3333-333333333333';
-  let turnPhase = 1;
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
-    const resp1 = makeResponse();
-    const comp = makeComposer(true);
-    view.append(resp1.resp, comp.box);
-    doc.body.append(view);
-    doc.activeElement = comp.editor;
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async () => ({
-        connection: 'live',
-        groups: [],
-        speed: null,
-        taskProgress: turnPhase === 1
-          ? {
-              status: 'running',
-              progressPercent: 30,
-              turnStepIdx: 10,
-              showInlineCard: true,
-              steps: [
-                { id: 1, title: '探测导出包', status: 'running', percent: 50 },
-                { id: 2, title: '提取短消息', status: 'pending', percent: 0 },
-              ],
-            }
-          : turnPhase === 2
-            ? {
-                status: 'running',
-                progressPercent: 10,
-                turnStepIdx: 12,
-                showInlineCard: false,
-                steps: [],
-              }
-            : {
-                status: 'completed',
-                progressPercent: 100,
-                turnStepIdx: 10,
-                showInlineCard: true,
-                steps: [
-                  { id: 1, title: '已完成步骤 A', status: 'completed', percent: 100 },
-                  { id: 2, title: '已完成步骤 B', status: 'completed', percent: 100 },
-                ],
-              },
-      }),
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-    assert.ok(resp1.stepList.querySelector('.ag-pulse-inline-chat-host'), 'Turn 1 unfinished card must render initially');
-
-    // 新一轮消息发出且底部出现第二个 Working 气泡，resp1 上的未完成卡片必须被清理
-    const resp2 = makeResponse();
-    view.insertBefore(resp2.resp, comp.box);
-    turnPhase = 2;
-    await new Promise(r => setTimeout(r, 1300));
-    assert.equal(Boolean(resp1.stepList.querySelector('.ag-pulse-inline-chat-host')), false, 'Unfinished card on previous response must be removed when a new turn starts');
-
-    // 若上一轮卡片已经全部完成（无 running/pending/stalled），开启新回复时应保留已完成的复盘卡片
-    const completedViewResp1 = makeResponse();
-    resp1.resp.remove();
-    resp2.resp.remove();
-    view.insertBefore(completedViewResp1.resp, comp.box);
-    turnPhase = 3;
-    await new Promise(r => setTimeout(r, 1300));
-    assert.ok(completedViewResp1.stepList.querySelector('.ag-pulse-inline-chat-host'), 'Completed card renders on turn 1');
-
-    const resp3 = makeResponse();
-    view.insertBefore(resp3.resp, comp.box);
-    turnPhase = 2;
-    await new Promise(r => setTimeout(r, 1300));
-    assert.ok(completedViewResp1.stepList.querySelector('.ag-pulse-inline-chat-host'), 'All-completed recap card may remain on previous response');
-  });
-});
-
-test('null taskProgress or empty new conversation scope clears stale card without cascade id', async () => {
-  let hasProgress = true;
-  await withMockBrowser(() => createTestDom({ pathname: '/' }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
-    const view = new MiniElement('div', { 'data-testid': 'conversation-view' });
-    const resp1 = makeResponse();
-    const comp = makeComposer(true);
-    view.append(resp1.resp, comp.box);
-    doc.body.append(view);
-    doc.activeElement = comp.editor;
-
-    win.agPulseHost = {
-      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-      setPreferences: async i => i,
-      report: () => {},
-      getMetrics: async () => ({
-        connection: 'live',
-        groups: [],
-        speed: null,
-        taskProgress: hasProgress
-          ? {
-              status: 'running',
-              progressPercent: 40,
-              turnStepIdx: 1,
-              showInlineCard: true,
-              steps: [
-                { id: 1, title: '步骤 1', status: 'running', percent: 50 },
-                { id: 2, title: '步骤 2', status: 'pending', percent: 0 },
-              ],
-            }
-          : null,
-      }),
-    };
-
-    installWidget();
-    await new Promise(r => setTimeout(r, 30));
-    assert.ok(resp1.stepList.querySelector('.ag-pulse-inline-chat-host'));
-
-    hasProgress = false;
-    await new Promise(r => setTimeout(r, 1300));
-    assert.equal(Boolean(resp1.stepList.querySelector('.ag-pulse-inline-chat-host')), false, 'Stale card must clear when taskProgress becomes null even without data-cascade-id');
-  });
-});
-
-test('single-child agent-response does not ping-pong or recreate inline card across repeated renders', async () => {
-  const convId = '55555555-5555-5555-5555-555555555555';
+test('widget removes stale inline chat step cards and never injects new ones into agent-response', async () => {
+  const convId = '11111111-1111-1111-1111-111111111111';
   await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer }) => {
     const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
-    // Single native child without data-step-rows or [data-step-list] — previously caused infinite ping-pong between resp and children[1]
     const resp = new MiniElement('div', { 'data-testid': 'agent-response' });
-    const innerContent = new MiniElement('div', { class: 'prose' });
-    resp.append(innerContent);
-    const comp = makeComposer(true);
+    const staleCard = new MiniElement('div', { class: 'ag-pulse-inline-chat-host' });
+    resp.append(staleCard);
+    const comp = makeComposer();
     view.append(resp, comp.box);
     doc.body.append(view);
-    doc.activeElement = comp.editor;
 
     win.agPulseHost = {
       getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
@@ -1019,114 +594,245 @@ test('single-child agent-response does not ping-pong or recreate inline card acr
         connection: 'live',
         groups: [],
         speed: null,
-        taskProgress: {
-          status: 'running',
-          progressPercent: 50,
-          turnStepIdx: 3,
-          showInlineCard: true,
-          steps: [
-            { id: 1, title: '读取代码', status: 'completed', percent: 100 },
-            { id: 2, title: '执行验证', status: 'running', percent: 50 },
-          ],
-        },
+        todos: { schema: 1, revision: 1, updatedAt: null, items: [], activeCount: 0, doneCount: 0, aiCount: 0, groups: [] },
       }),
     };
 
     installWidget();
     await new Promise(r => setTimeout(r, 30));
-    const card1 = resp.querySelector('.ag-pulse-inline-chat-host');
-    assert.ok(card1, 'Inline card must mount inside single-child agent-response');
-    assert.equal(card1.parentElement, resp);
 
-    // Wait across two polling cycles (2 * 800ms) and assert the exact same card node stays put without jumping into innerContent
-    await new Promise(r => setTimeout(r, 1700));
-    const cards = resp.querySelectorAll('.ag-pulse-inline-chat-host');
-    assert.equal(cards.length, 1);
-    assert.strictEqual(cards[0], card1, 'Inline card must not be destroyed/recreated or bounced across ticks');
-    assert.equal(innerContent.querySelector('.ag-pulse-inline-chat-host'), null);
+    assert.equal(doc.querySelectorAll('.ag-pulse-inline-chat-host').length, 0, 'Stale step cards must be removed and never re-injected');
+    const bar = doc.getElementById('ag-pulse-status-bar');
+    assert.ok(bar?.shadowRoot, 'Bottom status bar must still mount');
+    assert.equal(bar.shadowRoot.getElementById('todo-chip').hidden, false, 'Todo chip must be visible when todos snapshot is present');
+    assert.equal(bar.shadowRoot.getElementById('todo-count').textContent, '0');
   });
 });
 
-test('2.34.0 input-stop-button and localized 停止执行 aria-label both report hostGenerating=true', async () => {
-  const convId = '66666666-6666-6666-6666-666666666666';
-  for (const attrs of [{ 'data-testid': 'input-stop-button' }, { 'aria-label': '停止执行' }]) {
-    const calls = [];
-    await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer }) => {
-      const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
-      const comp = makeComposer(true);
-      const stopBtn = new MiniElement('button', attrs);
-      comp.box.append(stopBtn);
-      view.append(comp.box);
-      doc.body.append(view);
-      doc.activeElement = comp.editor;
-
-      win.agPulseHost = {
-        getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
-        setPreferences: async i => i,
-        report: () => {},
-        getMetrics: async input => {
-          calls.push(input);
-          return { connection: 'live', groups: [], speed: null, taskProgress: null };
-        },
-      };
-
-      installWidget();
-      await new Promise(r => setTimeout(r, 30));
-      assert.ok(calls.length >= 1);
-      assert.equal(calls[0].hostGenerating, true, `Expected hostGenerating=true for ${JSON.stringify(attrs)}`);
-    });
-  }
-});
-
-test('official [data-testid="step-plan"] suppresses duplicate plugin card and shows stalled-only bar on stall', async () => {
-  const convId = '77777777-7777-7777-7777-777777777777';
-  let stalled = false;
-  await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer, makeResponse }) => {
+test('todo chip stays hidden when backend does not provide todos (IDE compatibility)', async () => {
+  const convId = '11111111-1111-1111-1111-111111111111';
+  await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer }) => {
     const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
-    const resp = makeResponse();
-    const officialPlan = new MiniElement('div', { 'data-testid': 'step-plan' });
-    officialPlan.textContent = 'Official step plan';
-    resp.stepList.append(officialPlan);
-    const comp = makeComposer(true);
-    view.append(resp.resp, comp.box);
+    view.append(makeComposer().box);
     doc.body.append(view);
-    doc.activeElement = comp.editor;
 
     win.agPulseHost = {
       getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
       setPreferences: async i => i,
       report: () => {},
-      getMetrics: async () => ({
-        connection: 'live',
-        groups: [],
-        speed: null,
-        taskProgress: {
-          status: stalled ? 'stalled' : 'running',
-          isStalled: stalled,
-          stalledDuration: stalled ? 185 : 0,
-          stalledReason: stalled ? '模型思考已连续 185 秒无新响应' : null,
-          progressPercent: 50,
-          turnStepIdx: 9,
-          hasNativeStepPlan: true,
-          showInlineCard: stalled,
-          steps: [
-            { id: 1, title: '官方步骤 1', status: 'completed', percent: 100 },
-            { id: 2, title: '官方步骤 2', status: stalled ? 'stalled' : 'running', percent: 50 },
-          ],
-        },
-      }),
+      getMetrics: async () => ({ connection: 'live', groups: [], speed: null }),
     };
 
     installWidget();
     await new Promise(r => setTimeout(r, 30));
-    assert.equal(Boolean(resp.stepList.querySelector('.ag-pulse-inline-chat-host')), false, 'Must not render duplicate inline card alongside official step-plan');
 
-    // Trigger stalled state -> show compact wake-up bar ONLY (hide duplicate ic-list)
-    stalled = true;
-    await new Promise(r => setTimeout(r, 1300));
-    const host = resp.stepList.querySelector('.ag-pulse-inline-chat-host');
-    assert.ok(host, 'Stalled state should mount recovery wake-up banner');
-    assert.equal(host.shadowRoot.getElementById('ic-stalled-bar').hidden, false, 'Stalled recovery bar must be visible');
-    assert.equal(host.shadowRoot.getElementById('ic-list').hidden, true, 'Duplicate step list must stay hidden when official step-plan exists');
+    const bar = doc.getElementById('ag-pulse-status-bar');
+    assert.equal(bar.shadowRoot.getElementById('todo-chip').hidden, true);
+  });
+});
+
+test('todo organizer popup supports add, toggle, group filter, clear done, and safe chat extraction', async () => {
+  const convId = '11111111-1111-1111-1111-111111111111';
+  const items = [
+    { id: 'ai000001', title: '核对 2.36 兼容', done: false, priority: 'high', group: '发布', note: 'AI 提取', source: 'ai', conversationId: convId, createdAt: '2026-12-01T06:00:00.000Z', updatedAt: '2026-12-01T06:00:00.000Z', completedAt: null },
+  ];
+  let rev = 1;
+  const makeSnap = () => ({
+    schema: 1,
+    revision: rev,
+    updatedAt: '2026-12-01T06:00:00.000Z',
+    items: [...items],
+    activeCount: items.filter(i => !i.done).length,
+    doneCount: items.filter(i => i.done).length,
+    aiCount: items.filter(i => i.source === 'ai').length,
+    groups: [...new Set(items.map(i => i.group).filter(Boolean))],
+  });
+  const actions = [];
+
+  await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer }) => {
+    const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
+    const comp = makeComposer();
+    let sentCount = 0;
+    comp.sendBtn.addEventListener('click', () => { sentCount++; });
+    comp.editor.addEventListener('beforeinput', e => {
+      if (e.inputType === 'insertText') comp.editor.textContent += e.data;
+    });
+    view.append(comp.box);
+    doc.body.append(view);
+
+    win.agPulseHost = {
+      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
+      setPreferences: async i => i,
+      report: () => {},
+      getMetrics: async () => ({ connection: 'live', groups: [], speed: null, todos: makeSnap() }),
+      todoAction: async input => {
+        actions.push(input);
+        rev++;
+        if (input.action === 'add') {
+          items.unshift({
+            id: `man0000${rev}`,
+            title: input.title,
+            done: false,
+            priority: input.priority || 'normal',
+            group: input.group || '',
+            note: '',
+            source: 'manual',
+            conversationId: input.conversationId || null,
+            createdAt: '2026-12-01T06:01:00.000Z',
+            updatedAt: '2026-12-01T06:01:00.000Z',
+            completedAt: null,
+          });
+        } else if (input.action === 'toggle') {
+          const item = items.find(i => i.id === input.id);
+          if (item) item.done = !item.done;
+        } else if (input.action === 'clearCompleted') {
+          for (let i = items.length - 1; i >= 0; i--) if (items[i].done) items.splice(i, 1);
+        }
+        return makeSnap();
+      },
+    };
+
+    installWidget();
+    await new Promise(r => setTimeout(r, 30));
+
+    const sr = doc.getElementById('ag-pulse-status-bar').shadowRoot;
+    const chip = sr.getElementById('todo-chip');
+    assert.equal(sr.getElementById('todo-count').textContent, '1');
+    assert.equal(chip.classList.contains('has-high'), true);
+
+    // Open popup and add a manual todo
+    chip.click();
+    assert.equal(sr.getElementById('todos-card').hidden, false);
+    const input = sr.getElementById('todo-input');
+    const groupInput = sr.getElementById('todo-group-input');
+    input.value = '手动补充待办';
+    groupInput.value = '插件';
+    sr.getElementById('todo-add-btn').click();
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(actions[0].action, 'add');
+    assert.equal(actions[0].title, '手动补充待办');
+    assert.equal(actions[0].group, '插件');
+    assert.equal(sr.getElementById('todo-count').textContent, '2');
+
+    // Toggle first item done and clear completed
+    const toggleBtn = sr.getElementById('todo-list').querySelector('button[data-todo-toggle="1"]');
+    assert.ok(toggleBtn);
+    toggleBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(sr.getElementById('todo-count').textContent, '1');
+    assert.equal(sr.getElementById('todo-clear-done-btn').hidden, false);
+
+    sr.getElementById('todo-clear-done-btn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(actions.at(-1).action, 'clearCompleted');
+    assert.equal(sr.getElementById('todo-clear-done-btn').hidden, true);
+
+    // Extract button refuses to overwrite an existing draft
+    comp.editor.textContent = '我写了一半的草稿';
+    sr.getElementById('todo-extract-btn').click();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(comp.editor.textContent, '我写了一半的草稿');
+    assert.equal(sentCount, 0);
+
+    // Extract button sends cleanly with full installed CLI path when editor is empty
+    comp.editor.textContent = '';
+    sr.getElementById('todo-extract-btn').disabled = false;
+    sr.getElementById('todo-extract-btn').click();
+    await new Promise(r => setTimeout(r, 240));
+    assert.match(comp.editor.textContent, /~\/\.gemini\/config\/plugins\/antigravity-pulse\/compat\/todo-cli\.py/);
+    assert.equal(sentCount, 1);
+  });
+});
+
+test('cold-start without composer and subagent aria-label button do not throw ReferenceError', async () => {
+  await withMockBrowser(() => createTestDom({ pathname: '/' }), async ({ win, doc, MiniElement }) => {
+    win.agPulseHost = {
+      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
+      setPreferences: async i => i,
+      report: () => {},
+      getMetrics: async () => ({ connection: 'live', groups: [], speed: null }),
+    };
+    assert.doesNotThrow(() => installWidget());
+
+    // Add a subagent-like input box with a non-send aria-label button
+    const box = new MiniElement('div', { 'data-testid': 'agent-input-box' });
+    const editor = new MiniElement('div', { role: 'textbox', contenteditable: 'true' });
+    const row = new MiniElement('div');
+    const otherBtn = new MiniElement('button', { 'aria-label': 'Attach file' });
+    row.append(otherBtn);
+    box.append(editor, row);
+    doc.body.append(box);
+    await new Promise(r => setTimeout(r, 30));
+  });
+});
+
+test('user groups named all or __ai__ do not collide with built-in filters and stale poll does not roll back todos', async () => {
+  const convId = '11111111-1111-1111-1111-111111111111';
+  let metricsCalls = 0;
+  const rev1Snap = {
+    schema: 1,
+    revision: 10,
+    updatedAt: '2026-12-01T06:00:00.000Z',
+    items: [
+      { id: 'g0000001', title: '分组名冲突测试A', done: false, priority: 'normal', group: 'all', note: '', source: 'manual', conversationId: null, createdAt: '2026-12-01T06:00:00.000Z', updatedAt: '2026-12-01T06:00:00.000Z', completedAt: null },
+      { id: 'g0000002', title: '分组名冲突测试B', done: false, priority: 'normal', group: '__ai__', note: '', source: 'manual', conversationId: null, createdAt: '2026-12-01T06:00:00.000Z', updatedAt: '2026-12-01T06:00:00.000Z', completedAt: null },
+    ],
+    activeCount: 2,
+    doneCount: 0,
+    aiCount: 0,
+    groups: ['all', '__ai__'],
+  };
+  const rev2Snap = {
+    ...rev1Snap,
+    revision: 20,
+    items: [
+      ...rev1Snap.items,
+      { id: 'g0000003', title: '新增项不应被旧轮询回滚', done: false, priority: 'high', group: 'all', note: '', source: 'manual', conversationId: null, createdAt: '2026-12-01T06:01:00.000Z', updatedAt: '2026-12-01T06:01:00.000Z', completedAt: null },
+    ],
+    activeCount: 3,
+  };
+
+  await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer }) => {
+    const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
+    view.append(makeComposer().box);
+    doc.body.append(view);
+
+    win.agPulseHost = {
+      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
+      setPreferences: async i => i,
+      report: () => {},
+      getMetrics: async () => {
+        metricsCalls++;
+        // Always return stale rev 10 even after mutation bumps to rev 20
+        return { connection: 'live', groups: [], speed: null, preferences: { language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }, todos: rev1Snap };
+      },
+      todoAction: async () => rev2Snap,
+    };
+
+    installWidget();
+    await new Promise(r => setTimeout(r, 30));
+
+    const sr = doc.getElementById('ag-pulse-status-bar').shadowRoot;
+    sr.getElementById('todo-chip').click();
+    const pills = sr.getElementById('todo-group-bar').querySelectorAll('button');
+    assert.deepEqual(pills.map(p => p.getAttribute('data-todo-group')), ['all', 'group:all', 'group:__ai__']);
+
+    // Filter by user group "__ai__" must show only the manual item in group "__ai__"
+    pills[2].click();
+    const renderedTitles = sr.getElementById('todo-list').querySelectorAll('.todo-item-title').map(el => el.textContent);
+    assert.deepEqual(renderedTitles, ['分组名冲突测试B']);
+
+    // Perform an add action bumping revision to 20, then force a stale poll (rev 10)
+    pills[0].click();
+    sr.getElementById('todo-input').value = '新增项不应被旧轮询回滚';
+    sr.getElementById('todo-add-btn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(sr.getElementById('todo-count').textContent, '3');
+
+    sr.getElementById('todo-refresh-btn').click();
+    await new Promise(r => setTimeout(r, 40));
+    assert.ok(metricsCalls >= 2);
+    assert.equal(sr.getElementById('todo-count').textContent, '3', 'Stale getMetrics response must not roll back newer todo revision');
   });
 });

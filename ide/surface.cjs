@@ -7,7 +7,7 @@ module.exports = function createIdeSurface() {
     // VS Code requires TrustedHTML and owns all permitted policies. Build this
     // plugin's fixed template using DOM operations, without adding a policy or
     // weakening the host CSP. Never pass model responses or host HTML here.
-    const tags=new Set('style div span label button strong section dl dt dd p i svg path circle ellipse rect header h1 h2 nav footer table thead tbody tr th td details summary'.split(' '));
+    const tags=new Set('style div span label button strong section dl dt dd p i svg path circle ellipse rect header h1 h2 nav footer table thead tbody tr th td details summary input datalist option'.split(' '));
     const entities={amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:'\u00a0'};
     const decode=s=>s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi,(all,key)=>{
       if(key[0]==='#'){const cp=parseInt(key.slice(key[1]?.toLowerCase()==='x'?2:1),key[1]?.toLowerCase()==='x'?16:10);return Number.isInteger(cp)&&cp>=0&&cp<=0x10ffff?String.fromCodePoint(cp):all;}
@@ -25,14 +25,14 @@ module.exports = function createIdeSurface() {
         const element=svg?document.createElementNS('http://www.w3.org/2000/svg',tag):document.createElement(tag);
         const attrs=match[2]||'',attr=/([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?/g;
         for(let a;(a=attr.exec(attrs));){
-          const name=a[1];if(name==='/'||/^on/i.test(name)||/^(src|href|srcdoc)$/i.test(name))throw Error('Unsupported dashboard template attribute');
+          const name=a[1];if(name==='/'||/^on/i.test(name)||/^(src|href|srcdoc|formaction)$/i.test(name))throw Error('Unsupported dashboard template attribute');
           element.setAttribute(name,decode(a[2]??a[3]??a[4]??''));
         }
         parent.append(element);
         if(tag==='style'){
           const end=markup.indexOf('</style>',token.lastIndex);if(end<0)throw Error('Unclosed dashboard style');
           element.textContent=markup.slice(token.lastIndex,end);token.lastIndex=end+8;
-        }else if(!match[0].endsWith('/>'))stack.push(element);
+        }else if(!match[0].endsWith('/>')&&tag!=='input')stack.push(element);
       }
       offset=token.lastIndex;
     }

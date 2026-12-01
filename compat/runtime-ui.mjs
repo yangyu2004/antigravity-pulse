@@ -136,6 +136,7 @@ function rendererBridge(binding) {
     getPreferences: () => call('preferences', {}),
     setPreferences: input => call('preferences', input),
     taskAction: input => call('task-action', input),
+    todoAction: input => call('todos', input),
     report: input => { void call('diagnostic', input); },
   };
 }
@@ -157,7 +158,7 @@ export function makeRendererSource(i18n, widget, theme = '', owner = null, gener
 
 export class RuntimeUi {
   constructor({ snapshot, source, profile = platformPaths().profile,
-    dataDir, preferences, updater=null, taskAction=null, owner=null, owns=async()=>true, enabled = async () => true, discover = discoverTargets, targetOrigin = target => new URL(target.url).origin, connect = (url, options) => new CdpConnection(url, options), interval = 3000 } = {}) {
+    dataDir, preferences, updater=null, taskAction=null, todos=null, owner=null, owns=async()=>true, enabled = async () => true, discover = discoverTargets, targetOrigin = target => new URL(target.url).origin, connect = (url, options) => new CdpConnection(url, options), interval = 3000 } = {}) {
     this.snapshot = snapshot; this.source = source; this.profile = profile; this.dataDir = dataDir; this.enabled = enabled;
     this.discover = discover; this.connect = connect; this.interval = interval; this.sessions = new Map(); this.running = false;
     this.targetOrigin=targetOrigin;
@@ -165,6 +166,7 @@ export class RuntimeUi {
     this.preferences=preferences;
     this.updater=updater;
     this.taskAction=taskAction;
+    this.todos=todos;
     this.owner=owner;this.owns=owns;
     this.binding=owner?BINDING+'_'+owner.replaceAll('-',''):BINDING;
   }
@@ -209,7 +211,17 @@ export class RuntimeUi {
     if (message.method === 'Runtime.executionContextsCleared') { connection.contexts.clear();connection.contextCandidates.clear();connection.mounted=false;return; }
     if (message.method === 'Runtime.executionContextDestroyed') { connection.contexts.delete(p.executionContextId);connection.contextCandidates.delete(p.executionContextId);return; }
     if (message.method !== 'Runtime.bindingCalled' || p.name !== this.binding || !connection.contexts.has(p.executionContextId)) return;
-    if (typeof p.payload !== 'string' || p.payload.length > 4096 || connection.inflight >= 8) return;
+    if (typeof p.payload !== 'string' || connection.inflight >= 8) return;
+    if (p.payload.length > 4096) {
+      if (p.payload.length <= 16384) {
+        const idMatch = p.payload.match(/^\{"id":(\d+),/);
+        const oversizedId = idMatch ? Number(idMatch[1]) : 0;
+        if (Number.isSafeInteger(oversizedId) && oversizedId >= 1) {
+          void connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + oversizedId + ',' + JSON.stringify({ error: 'Payload too large' }) + ')'), contextId: p.executionContextId }).catch(() => {});
+        }
+      }
+      return;
+    }
     let input;
     try { input = JSON.parse(p.payload); if (!Number.isSafeInteger(input.id) || input.id < 1) return; } catch { return; }
     connection.inflight++;
@@ -233,14 +245,27 @@ export class RuntimeUi {
         }
         result = await this.taskAction({ action: 'reinvoke', conversationId: value.conversationId.toLowerCase() });
       }
+      else if (input.type === 'todos' && this.todos) {
+        if (!await this.enabled()) throw Error('Plugin disabled');
+        const value = input.input;
+        if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.action !== 'string' || !['list', 'add', 'toggle', 'update', 'delete', 'clearCompleted', 'setPriority'].includes(value.action)) {
+          throw new Error('Invalid todo action');
+        }
+        result = await this.todos(value);
+      }
       else if (input.type === 'diagnostic' && ['boot', 'mounted', 'mount-error'].includes(input.input?.stage)) {
         if (input.input.stage === 'mounted' && input.input.editorFound && input.input.composerFound) connection.mounted = true;
       } else return;
       if (JSON.stringify(result).length > 1048576) result = offline('Metrics response too large');
       if(this.stopping||!await this.owns())return;
       await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + JSON.stringify(result) + ')'), contextId: p.executionContextId });
-    } catch {
-      const failure=input.type==='preferences'?{error:'Language preference could not be saved or read'}:offline('等待 Antigrative Dashboard 重新连接');
+    } catch (err) {
+      const safeTodoErrors = new Set(['Plugin disabled', 'Invalid todo action', 'Invalid todo request', 'Unsupported todo action', 'Todo title is required', 'Todo list is full', 'Todo ID is required', 'Todo item not found', 'Invalid todo priority update', 'Invalid priority', 'Todos could not be read', 'Todos file is corrupted', 'Invalid todos schema', 'Todos could not be saved', 'Todo lock timed out', 'Sidecar ownership changed']);
+      const failure = input.type === 'preferences'
+        ? { error: 'Language preference could not be saved or read' }
+        : input.type === 'todos'
+          ? { error: safeTodoErrors.has(err?.message) ? err.message : 'Todos could not be updated' }
+          : offline('等待 Antigrative Dashboard 重新连接');
       if(this.stopping||!await this.owns())return;
       try { await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + JSON.stringify(failure) + ')'), contextId: p.executionContextId }); } catch { /* The next poll reconnects. */ }
     } finally { connection.inflight--; }

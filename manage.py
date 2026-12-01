@@ -590,6 +590,12 @@ def package(output=None):
 
 def main():
     global APP
+    if len(sys.argv) >= 2 and sys.argv[1] == 'todo':
+        cli_path = (PLUGIN / 'compat' / 'todo-cli.py') if not (SOURCE / 'compat' / 'todo-cli.py').is_file() else (SOURCE / 'compat' / 'todo-cli.py')
+        spec = importlib.util.spec_from_file_location('pulse_todo_cli', cli_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.main(sys.argv[2:], prog='manage.py todo')
     parser = argparse.ArgumentParser(description='Antigrative Dashboard lifecycle manager')
     sub = parser.add_subparsers(dest='action', required=True)
     p = sub.add_parser('install'); group = p.add_mutually_exclusive_group()

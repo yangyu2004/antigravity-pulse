@@ -9,11 +9,11 @@ import { loadSidecarSdk } from './sdk.mjs';
 import { RuntimeUi, makeRendererSource } from '../../compat/runtime-ui.mjs';
 import { platformPaths } from '../../compat/platform.mjs';
 import { PreferencesStore } from '../../compat/preferences.mjs';
+import { TodoStore, safeTodoErrorMessage } from '../../compat/todos.mjs';
 import { SidecarOwner } from '../../compat/sidecar-owner.mjs';
 import { readHostTheme } from '../../compat/host-theme.mjs';
 import { panelAppSource,panelPageSource } from './panel-source.mjs';
 import { AppUpdater, releaseRuntimeDirectory } from './updater.mjs';
-import { TaskMonitor } from './task-monitor.mjs';
 import { TitleRenamer } from './title-renamer.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -30,53 +30,17 @@ const store = new MetricsStore(undefined,{owns});
 const usage=new DesktopUsage(store,undefined,{host:'app',owns});
 store.onTrajectory=async(scope,id,raw)=>{if(!ownership||await ownership.isOwner())await usage.ingest(scope,id,raw);};
 const preferences=new PreferencesStore();
-const taskMonitor=new TaskMonitor();
+const todoStore=new TodoStore({owns:()=>ownership?ownership.isOwner():true});
 const titleRenamer=new TitleRenamer({client:store.client,dataDir:paths.data,owns});
 const updater=new AppUpdater({pluginDir:join(HERE,'..','..'),dataDir:paths.data});
 let activeTurnAt=0;
-const GUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const metrics = async input => {
   if(ownership&&!await ownership.isOwner())throw Error('Sidecar ownership changed');
   const s=runtimeSettings();
   const base=await store.snapshot(input);if(input?.usageSync===true)void usage.sync(true);
   if(s.autoChineseTitle!==false)titleRenamer.maybeSync(input?.conversationId);
-  const cascadeState=typeof store.cascadeRunState==='function'?await store.cascadeRunState(input?.conversationId,{force:input?.force===true}):null;
-  const taskProgress=await taskMonitor.snapshot(input?.conversationId,{
-    hostGenerating:input?.hostGenerating,
-    domRunningSubagents:input?.domRunningSubagents,
-    domRunningTasks:input?.domRunningTasks,
-    cascadeState,
-  });
-  if(taskProgress?.status==='running'||taskProgress?.status==='stalled')activeTurnAt=Date.now();
-  let auxTaskProgress=null;
-  if(Array.isArray(input?.extraConversationIds)&&input.extraConversationIds.length){
-    const ids=[];
-    const seen=new Set();
-    for(const rawId of input.extraConversationIds){
-      if(typeof rawId!=='string'||!GUID_RE.test(rawId))continue;
-      const extraId=rawId.toLowerCase();
-      if(extraId===input?.conversationId||seen.has(extraId))continue;
-      seen.add(extraId);
-      ids.push(extraId);
-      if(ids.length>=4)break;
-    }
-    if(ids.length){
-      const settled=await Promise.allSettled(ids.map(async extraId=>{
-        const extraCascade=typeof store.cascadeRunState==='function'?await store.cascadeRunState(extraId,{force:false}):null;
-        return [extraId,await taskMonitor.snapshot(extraId,{cascadeState:extraCascade})];
-      }));
-      const map={};
-      for(const item of settled){
-        if(item.status==='fulfilled'&&item.value[1]){
-          const [extraId,snap]=item.value;
-          map[extraId]=snap;
-          if(snap.status==='running'||snap.status==='stalled')activeTurnAt=Date.now();
-        }
-      }
-      if(Object.keys(map).length)auxTaskProgress=map;
-    }
-  }
-  return {...base,taskProgress,...(auxTaskProgress?{auxTaskProgress}:{}),hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
+  if(base?.speed?.status==='CASCADE_RUN_STATUS_RUNNING')activeTurnAt=Date.now();
+  return {...base,todos:await todoStore.snapshot(),hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
 };
 const usageSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','usage-ui.cjs'),'utf8');return `window.__agPulseUsageFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
 const updateSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','update-ui.cjs'),'utf8');return `window.__agPulseUpdateFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
@@ -104,16 +68,7 @@ const integration = new RuntimeUi({
   snapshot: input => metrics({...input,selectLatest:false}),
   preferences,
   updater,
-  taskAction: async input => {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: 'Invalid task action' };
-    if (input.action === 'reinvoke') {
-      if (typeof input.conversationId !== 'string' || !GUID_RE.test(input.conversationId)) {
-        return { ok: false, error: 'Invalid conversation ID' };
-      }
-      return await taskMonitor.reinvoke(input.conversationId.toLowerCase());
-    }
-    return { ok: false, error: 'Unsupported action' };
-  },
+  todos: input => todoStore.apply(input),
   owner:ownership?.token,owns:()=>ownership?ownership.isOwner():true,
   source: makeRendererSource(readFileSync(join(HERE,'..','..','compat','i18n.cjs'),'utf8'),readFileSync(join(HERE,'..','..','compat','inline-widget.cjs'),'utf8'),readFileSync(join(HERE,'..','..','compat','theme.cjs'),'utf8'),ownership?.token,ownership?.startedAt,updateSource()+usageSource()+hostI18nSource()),
   dataDir: paths.data,
@@ -133,6 +88,8 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   app.api('/api/integration', () => integration.health, 'GET');
   app.api('/api/preferences',()=>preferences.snapshot(),'GET');
   app.api('/api/preferences',async data=>{try{return await preferences.set(data);}catch{return new Response(JSON.stringify({error:'Language preference could not be saved'}),{status:400,contentType:'application/json'});}},'POST');
+  app.api('/api/todos',()=>todoStore.snapshot(),'GET');
+  app.api('/api/todos',async data=>{try{if(runtimeSettings().enabled===false)return new Response(JSON.stringify({error:'Plugin disabled'}),{status:403,contentType:'application/json'});if(Buffer.byteLength(JSON.stringify(data??null))>65536)return new Response(JSON.stringify({error:'Todo payload too large'}),{status:413,contentType:'application/json'});return await todoStore.apply(data);}catch(err){return new Response(JSON.stringify({error:safeTodoErrorMessage(err)}),{status:400,contentType:'application/json'});}},'POST');
   app.run();
   integration.start();
   let shuttingDown = false;
@@ -173,6 +130,20 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
         try {for await(const chunk of req){body+=chunk;if(body.length>1024)throw new Error('Preference payload too large');}
           res.end(JSON.stringify(await preferences.set(JSON.parse(body))));
         }catch{res.writeHead(400);res.end(JSON.stringify({error:'Language preference could not be saved'}));}
+        return;
+      }
+      res.writeHead(405);res.end();return;
+    }
+    if (url.pathname === '/api/todos') {
+      const sameOrigin=req.headers.origin===`http://${host}`;
+      if(req.headers.origin&&!sameOrigin){res.writeHead(403);res.end();return;}
+      res.setHeader('Cache-Control','no-store');res.setHeader('Content-Type','application/json; charset=utf-8');
+      if(req.method==='GET'){res.end(JSON.stringify(await todoStore.snapshot()));return;}
+      if(req.method==='POST'&&sameOrigin&&String(req.headers['content-type']).startsWith('application/json')){
+        const chunks=[];let size=0;
+        try {for await(const chunk of req){const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=buf.length;if(size>65536)throw new Error('Todo payload too large');chunks.push(buf);}
+          res.end(JSON.stringify(await todoStore.apply(JSON.parse(Buffer.concat(chunks).toString('utf8')))));
+        }catch(err){res.writeHead(400);res.end(JSON.stringify({error:err?.message==='Todo payload too large'?err.message:safeTodoErrorMessage(err)}));}
         return;
       }
       res.writeHead(405);res.end();return;

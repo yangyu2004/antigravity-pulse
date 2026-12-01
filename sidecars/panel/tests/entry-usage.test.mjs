@@ -28,6 +28,7 @@ async function entryFixture(host,url,selection=false){
     'runtime-ui.mjs':{RuntimeUi:Ui,makeRendererSource:()=>''},
     'platform.mjs':{platformPaths:()=>({data:'fixture',settings:'settings.json'})},
     'preferences.mjs':{PreferencesStore:class{async snapshot(){return {};}}},
+    'todos.mjs':{TodoStore:class{async snapshot(){return {schema:1,revision:0,updatedAt:null,items:[],activeCount:0,doneCount:0,aiCount:0,groups:[]};} async apply(){return {schema:1,revision:1,updatedAt:null,items:[],activeCount:0,doneCount:0,aiCount:0,groups:[]};}},safeTodoErrorMessage:()=>'Todos could not be updated'},
     'sidecar-owner.mjs':{SidecarOwner:Owner},'host-theme.mjs':{readHostTheme:async()=>({})},
     'panel-source.mjs':{panelAppSource:()=>'',panelPageSource:()=>''},
     'updater.mjs':{AppUpdater:class{},releaseRuntimeDirectory(){}},

@@ -31,6 +31,7 @@ module.exports = function createDashboardI18n(initialLanguage) {
       cacheBasis:'Cached input ÷ total input, weighted across requests. Cache writes are not hits.',cacheMissing:'{n} requests have unavailable cache statistics.',cacheUnavailable:'Cache statistics are unavailable for this conversation.',
       cacheCoverage:'{measured} of {total} requests',language:'Language',switchLanguage:'Switch to Chinese',languageSaveFailed:'Language preference could not be saved. Please retry.',reconnecting:'Waiting to reconnect',panelUnavailable:'The statistics panel cannot connect right now.',invalidData:'Incompatible statistics data',
       taskProgress:'Task Progress',taskRunning:'Running',taskStalled:'Stalled',taskCompleted:'Completed',taskIdle:'Idle',taskReinvoke:'Re-invoke',taskDataSource:'Data Source',taskElapsed:'Elapsed',taskStepsTitle:'Project Phase Progress',taskNoSteps:'No active tasks',taskCardTitle:'Project Progress & Stall Monitor',
+      todoChip:'Todos',todoTitle:'Organized Todos',todoSummary:'{active} open · {done} done',todoPlaceholder:'Add a todo item…',todoGroupPlaceholder:'Group (optional)',todoNotePlaceholder:'Short note (optional)',todoAdd:'Add',todoFilterActive:'Open ({n})',todoFilterAll:'All ({n})',todoFilterDone:'Done ({n})',todoGroupAll:'All groups',todoGroupAi:'AI organized',todoEmpty:'No open todos yet. Add one above or ask AI to organize this chat.',todoEmptyDone:'No completed todos yet.',todoEmptyFiltered:'No matching todos in this view.',todoPriorityHigh:'High',todoPriorityNormal:'Normal',todoPriorityLow:'Low',todoPriorityToggle:'Priority: {level} (click to cycle)',todoSourceAi:'AI',todoEdit:'Edit',todoDelete:'Delete',todoSave:'Save',todoCancel:'Cancel',todoClearDone:'Clear done',todoExtract:'Organize from chat',todoExtractDraft:'Clear input draft first',todoExtractSent:'Sent to AI',todoExtractFailed:'No input box found',todoSaveFailed:'Could not save todos. Please retry.',todoClose:'Close',todoRefresh:'Refresh todos',todoMarkDone:'Mark done',todoMarkOpen:'Mark open',
     },
     'zh-CN':{
       tokenPartial:'仅统计已知 Token（≥）：{input} 次请求缺少输入用量，{output} 次缺少输出用量。输出独立于缓存统计。',
@@ -59,6 +60,7 @@ module.exports = function createDashboardI18n(initialLanguage) {
       cacheRate:'缓存命中',cacheRead:'缓存读取',cacheInput:'总输入',cacheMiss:'未缓存输入',cacheWrite:'缓存写入',cacheOutput:'输出',cacheBasis:'缓存读取 token ÷ 总输入 token，按请求 token 总量加权；缓存写入不算命中。',cacheMissing:'{n} 次请求缺少缓存统计。',cacheUnavailable:'此会话暂无可用缓存统计。',cacheCoverage:'{measured} / {total} 次请求',
       language:'语言',switchLanguage:'Switch to English',languageSaveFailed:'语言设置暂时无法保存，请重试。',reconnecting:'等待控件重新连接',panelUnavailable:'统计面板暂时无法连接',invalidData:'统计数据格式不兼容',
       taskProgress:'项目进度',taskRunning:'进行中',taskStalled:'疑似卡住',taskCompleted:'已完成',taskIdle:'待命',taskReinvoke:'重新调起',taskDataSource:'数据源',taskElapsed:'已耗时',taskStepsTitle:'项目分阶段执行进度',taskNoSteps:'暂无执行中任务',taskCardTitle:'项目分阶段进度与防卡住监控',
+      todoChip:'待办',todoTitle:'待办事项整理',todoSummary:'{active} 项待办 · {done} 项已完成',todoPlaceholder:'输入待办事项，回车添加…',todoGroupPlaceholder:'分组（可选）',todoNotePlaceholder:'简短备注（可选）',todoAdd:'添加',todoFilterActive:'待办 ({n})',todoFilterAll:'全部 ({n})',todoFilterDone:'已完成 ({n})',todoGroupAll:'全部分组',todoGroupAi:'AI 整理',todoEmpty:'暂无待办事项。可直接输入添加，或点击下方让 AI 整理当前对话。',todoEmptyDone:'暂无已完成事项。',todoEmptyFiltered:'当前筛选下没有待办事项。',todoPriorityHigh:'高优',todoPriorityNormal:'普通',todoPriorityLow:'低优',todoPriorityToggle:'优先级：{level}（点击切换）',todoSourceAi:'AI',todoEdit:'编辑',todoDelete:'删除',todoSave:'保存',todoCancel:'取消',todoClearDone:'清理已完成',todoExtract:'✦ 整理当前对话',todoExtractDraft:'请先清空输入框草稿',todoExtractSent:'已发给 AI 整理',todoExtractFailed:'未找到输入框',todoSaveFailed:'待办保存失败，请重试。',todoClose:'收起',todoRefresh:'刷新待办',todoMarkDone:'标记完成',todoMarkOpen:'恢复为待办',
     },
     'zh-TW':{
       tokenPartial:'僅統計已記錄的 Token（≥）：{input} 次請求缺少輸入用量，{output} 次缺少輸出用量。輸出計算獨立於快取統計。',
@@ -87,6 +89,7 @@ module.exports = function createDashboardI18n(initialLanguage) {
       cacheRate:'快取命中率',cacheRead:'快取讀取',cacheInput:'總輸入',cacheMiss:'未快取輸入',cacheWrite:'快取寫入',cacheOutput:'輸出',cacheBasis:'快取讀取 Token ÷ 總輸入 Token，依各請求之 Token 總量加權計算；快取寫入不列入命中。',cacheMissing:'{n} 次請求缺少快取統計資料。',cacheUnavailable:'此對話目前無法取得快取統計資料。',cacheCoverage:'{measured} / {total} 次請求',
       language:'語言',switchLanguage:'Switch to English',languageSaveFailed:'語言設定暫時無法儲存，請再試一次。',reconnecting:'等待控制項重新連線',panelUnavailable:'統計面板暫時無法連線',invalidData:'統計資料格式不相容',
       taskProgress:'專案進度',taskRunning:'進行中',taskStalled:'疑似卡住',taskCompleted:'已完成',taskIdle:'待命',taskReinvoke:'重新調起',taskDataSource:'資料來源',taskElapsed:'已耗時',taskStepsTitle:'專案分階段執行進度',taskNoSteps:'暫無執行中任務',taskCardTitle:'專案分階段進度與防卡住監控',
+      todoChip:'待辦',todoTitle:'待辦事項整理',todoSummary:'{active} 項待辦 · {done} 項已完成',todoPlaceholder:'輸入待辦事項，按 Enter 新增…',todoGroupPlaceholder:'分組（可選）',todoNotePlaceholder:'簡短備註（可選）',todoAdd:'新增',todoFilterActive:'待辦 ({n})',todoFilterAll:'全部 ({n})',todoFilterDone:'已完成 ({n})',todoGroupAll:'全部分組',todoGroupAi:'AI 整理',todoEmpty:'暫無待辦事項。可直接輸入新增，或點擊下方讓 AI 整理目前對話。',todoEmptyDone:'暫無已完成事項。',todoEmptyFiltered:'目前篩選條件下沒有待辦事項。',todoPriorityHigh:'高優',todoPriorityNormal:'普通',todoPriorityLow:'低優',todoPriorityToggle:'優先級：{level}（點擊切換）',todoSourceAi:'AI',todoEdit:'編輯',todoDelete:'刪除',todoSave:'儲存',todoCancel:'取消',todoClearDone:'清理已完成',todoExtract:'✦ 整理目前對話',todoExtractDraft:'請先清空輸入框草稿',todoExtractSent:'已交給 AI 整理',todoExtractFailed:'找不到輸入框',todoSaveFailed:'待辦儲存失敗，請重試。',todoClose:'收起',todoRefresh:'重新整理待辦',todoMarkDone:'標記完成',todoMarkOpen:'恢復為待辦',
     },
   };
   let language=initialLanguage==='en'||initialLanguage==='zh-TW'?initialLanguage:'zh-CN';
@@ -187,10 +190,11 @@ module.exports = function createDashboardI18n(initialLanguage) {
         if(next<revision)return;
         if(error&&epoch>0&&value.language!==language)return; // retain an unsaved choice and its warning
         if(value.language===null&&epoch===0&&valid(initialLanguage)){void choose(initialLanguage);return;}
+        const prevRev=revision,prevLang=language,prevErr=error;
         revision=next;error=false;
         if(valid(value.language)&&language!==value.language){language=value.language;if(value.language!=='en')lastZh=value.language;remember();}
-        notify();
-      } catch {error=true;notify();}
+        if(revision!==prevRev||language!==prevLang||error!==prevErr)notify();
+      } catch {if(!error){error=true;notify();}}
     }
     function choose(value) {
       if(disposed||!valid(value))return Promise.resolve();

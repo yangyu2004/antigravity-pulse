@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.12 — 2026-12-01
+
+- **产品定位升级：移除聊天区步骤卡片，改造为「全局待办事项整理清单（AI + 手动双录入）」**：
+  - 将实时执行步骤交还 Antigravity 官方原生 `update_steps` 卡片，彻底停止在对话消息区注入 `.ag-pulse-inline-chat-host` 并自动清理历史残留节点，同时去除每 600ms 的高频聊天树运行态 DOM 扫描。
+  - 新增跨进程并发安全的全局待办存储引擎 `compat/todos.mjs`（原子落盘 `0o600`、文件锁、基于 `stat` 的外部写入秒级热加载、按优先级与时间自动排序、按归一化标题去重批量同步）及零依赖 CLI `compat/todo-cli.py`（同时接入 `manage.py todo` 子命令）。
+  - 将底栏原任务进度胶囊与悬浮卡全面改版为 `#todo-chip` / `#todos-card`：支持手动添加、高/普通/低优先级切换、分组标签与自动补全、双击行内编辑、勾选完成、按状态/分组/AI 来源筛选、一键清理已完成及安全的「✦ 整理当前对话」快捷触发（草稿保护不覆盖）。
+  - `compat/runtime-ui.mjs` 与 `sidecars/panel/main.mjs` 新增 `todos` 桥接协议及 `/api/todos` 接口；`compat/i18n.cjs` 补全简中/繁中/英文待办词条；`rules/AGENTS.md` 同步 AI 写入全局待办的 CLI 约定。
+  - 兼容 `Antigravity 2.36.0`，并保持 IDE 扩展在未启用待办快照时胶囊自动隐藏、布局零回归。
+
 ## 0.9.11 — 2026-11-25
 
 - **原生联动 Antigravity `2.34.0+` 官方 `update_steps` 步骤卡片（彻底消除双卡片重影）**：

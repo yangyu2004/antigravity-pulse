@@ -1,7 +1,7 @@
 {
   "name": "antigravity-pulse",
   "display_name": "Antigravity Pulse",
-  "description": "联动官方步骤卡片（防重影避让）与防卡死一键唤醒、Token 吞吐率/缓存/上下文与 5h·周配额监控、全界面实时汉化及新建中文对话自动重命名。",
-  "version": "0.9.11",
+  "description": "全局待办事项整理清单（支持 AI/手动双录入）、Token 吞吐率/缓存/上下文与 5h·周配额监控、全界面实时汉化及新建中文对话自动重命名。",
+  "version": "0.9.12",
   "logo": "assets/logo.svg"
 }
