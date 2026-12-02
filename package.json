@@ -1,6 +1,6 @@
 {
   "name": "antigravity-pulse",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "private": true,
   "description": "Global organized todo checklist (AI + manual dual-entry), token throughput/cache/context & quota monitor, host UI localization, and auto Chinese title renamer for Antigravity",
   "license": "MIT",

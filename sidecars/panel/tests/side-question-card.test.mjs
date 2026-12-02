@@ -507,6 +507,8 @@ async function withMockBrowser(setup, run) {
     matchMedia: globalThis.matchMedia,
     InputEvent: globalThis.InputEvent,
     KeyboardEvent: globalThis.KeyboardEvent,
+    ClipboardEvent: globalThis.ClipboardEvent,
+    DataTransfer: globalThis.DataTransfer,
     setInterval: globalThis.setInterval,
     clearInterval: globalThis.clearInterval,
   };
@@ -563,6 +565,12 @@ async function withMockBrowser(setup, run) {
   globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   globalThis.InputEvent = class { constructor(type, init = {}) { Object.assign(this, { type, ...init }); } };
   globalThis.KeyboardEvent = class { constructor(type, init = {}) { Object.assign(this, { type, ...init }); } };
+  globalThis.DataTransfer = class {
+    constructor() { this._data = new Map(); }
+    setData(k, v) { this._data.set(k, String(v)); }
+    getData(k) { return this._data.get(k) || ''; }
+  };
+  globalThis.ClipboardEvent = class { constructor(type, init = {}) { Object.assign(this, { type, ...init }); } };
   try {
     await run({ win, doc, MiniElement, makeComposer });
   } finally {
@@ -739,9 +747,135 @@ test('todo organizer popup supports add, toggle, group filter, clear done, and s
     comp.editor.textContent = '';
     sr.getElementById('todo-extract-btn').disabled = false;
     sr.getElementById('todo-extract-btn').click();
-    await new Promise(r => setTimeout(r, 240));
-    assert.match(comp.editor.textContent, /~\/\.gemini\/config\/plugins\/antigravity-pulse\/compat\/todo-cli\.py/);
+    await new Promise(r => setTimeout(r, 340));
+    assert.match(comp.editor.textContent, /~\/\.gemini\/config\/plugins\/antigravity-pulse\/compat\/todo-cli\.py sync --source ai --json/);
     assert.equal(sentCount, 1);
+  });
+});
+
+test('extract skips preceding voice-record/nested/stop buttons, polls for send-button, normalizes NBSP, supports zh-TW aria fallback, Enter submit, and error recovery', async () => {
+  const convId = '11111111-1111-1111-1111-111111111111';
+  const emptySnap = { schema: 1, revision: 1, updatedAt: '2026-12-02T05:00:00.000Z', items: [], activeCount: 0, doneCount: 0, aiCount: 0, groups: [] };
+
+  await withMockBrowser(() => createTestDom({ pathname: `/c/${convId}` }), async ({ win, doc, MiniElement, makeComposer }) => {
+    const view = new MiniElement('div', { 'data-testid': 'conversation-view', 'data-cascade-id': convId });
+    const comp = makeComposer();
+    // Reproduce exact Antigravity 2.36.0 DOM: voice memo button + stop button + nested subagent box precede real send-button.
+    const recordBtn = new MiniElement('button', {
+      'aria-label': '录制语音备忘',
+      'data-tooltip-id': 'input-send-button-record-tooltip',
+    });
+    recordBtn._rect = { left: 824, top: 658, width: 28, height: 28, right: 852, bottom: 686 };
+    const stopBtn = new MiniElement('button', {
+      'data-testid': 'send-button',
+      'aria-label': '取消 (⌃C)',
+    });
+    stopBtn._rect = { left: 840, top: 658, width: 28, height: 28, right: 868, bottom: 686 };
+    const nestedBox = new MiniElement('div', { 'data-testid': 'agent-input-box' });
+    const nestedSendBtn = new MiniElement('button', { 'data-testid': 'send-button', 'aria-label': '发送消息' });
+    nestedSendBtn._rect = { left: 700, top: 658, width: 28, height: 28, right: 728, bottom: 686 };
+    nestedBox.append(nestedSendBtn);
+
+    const realSendBtn = new MiniElement('button', {
+      'data-testid': 'send-button',
+      'aria-label': '发送消息',
+      'data-tooltip-id': 'input-send-button-send-tooltip',
+    });
+    realSendBtn._rect = { left: 860, top: 658, width: 28, height: 28, right: 888, bottom: 686 };
+    realSendBtn.disabled = true;
+
+    comp.row.childNodes = [];
+    comp.row.append(comp.branch, recordBtn, stopBtn, nestedBox, realSendBtn);
+
+    let recordClicks = 0, stopClicks = 0, nestedClicks = 0, sendClicks = 0, pasteInserts = 0, beforeInputCalls = 0;
+    recordBtn.addEventListener('click', () => { recordClicks++; });
+    stopBtn.addEventListener('click', () => { stopClicks++; });
+    nestedSendBtn.addEventListener('click', () => { nestedClicks++; });
+    realSendBtn.addEventListener('click', () => {
+      sendClicks++;
+      comp.editor.textContent = '';
+    });
+    // Insert via ClipboardEvent('paste') with NBSP mutation to verify paste path + NBSP normalization
+    // (must NOT trigger duplicate beforeinput paste) AND enable realSendBtn 140ms later so attempt >= 1 polling runs.
+    comp.editor.addEventListener('paste', e => {
+      pasteInserts++;
+      const text = e.clipboardData?.getData('text/plain') || '';
+      comp.editor.textContent += text.replace(/ /g, '\u00a0');
+      setTimeout(() => { realSendBtn.disabled = false; }, 140);
+    });
+    comp.editor.addEventListener('beforeinput', () => { beforeInputCalls++; });
+
+    view.append(comp.box);
+    doc.body.append(view);
+
+    win.agPulseHost = {
+      getPreferences: async () => ({ language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, revision: 1 }),
+      setPreferences: async i => i,
+      report: () => {},
+      getMetrics: async () => ({ connection: 'live', groups: [], speed: null, todos: emptySnap }),
+      todoAction: async () => emptySnap,
+    };
+
+    installWidget();
+    await new Promise(r => setTimeout(r, 30));
+    const sr = doc.getElementById('ag-pulse-status-bar').shadowRoot;
+    sr.getElementById('todo-chip').click();
+
+    const extractBtn = sr.getElementById('todo-extract-btn');
+    extractBtn.click();
+    await new Promise(r => setTimeout(r, 380));
+
+    assert.equal(recordClicks, 0, 'Must never click the voice memo button matching send-button tooltip substring');
+    assert.equal(stopClicks, 0, 'Must never click a cancel/stop button even if sharing send-button testid');
+    assert.equal(nestedClicks, 0, 'Must never click a nested subagent input box send button');
+    assert.equal(pasteInserts, 1, 'ClipboardEvent paste fallback should run once');
+    assert.equal(beforeInputCalls, 0, 'NBSP-normalized text match must prevent duplicate beforeinput paste');
+    assert.equal(sendClicks, 1, 'Must poll and click the real [data-testid="send-button"] once enabled');
+    assert.equal(extractBtn.textContent, '已发给 AI 整理');
+
+    // Test zh-TW host-i18n aria-label fallback ("發送消息") without data-testid
+    realSendBtn.remove();
+    const twSendBtn = new MiniElement('button', { 'aria-label': '發送消息' });
+    twSendBtn._rect = { left: 860, top: 658, width: 28, height: 28, right: 888, bottom: 686 };
+    let twClicks = 0;
+    twSendBtn.addEventListener('click', () => { twClicks++; comp.editor.textContent = ''; });
+    comp.row.append(twSendBtn);
+    extractBtn.disabled = false;
+    extractBtn.click();
+    await new Promise(r => setTimeout(r, 240));
+    assert.equal(twClicks, 1, 'Must match zh-TW translated aria-label "發送消息"');
+
+    // Test Enter fallback submitting cleanly when no send button exists
+    twSendBtn.remove();
+    let enterSubmits = 0;
+    const onEnter = e => {
+      if (e.key === 'Enter') { enterSubmits++; comp.editor.textContent = ''; }
+    };
+    comp.editor.addEventListener('keydown', onEnter);
+    extractBtn.disabled = false;
+    extractBtn.click();
+    await new Promise(r => setTimeout(r, 560));
+    assert.equal(enterSubmits, 1);
+    assert.equal(extractBtn.textContent, '已发给 AI 整理');
+
+    // Test honest todoExtractFilled fallback when neither send button nor Enter clears the editor
+    comp.editor._listeners.set('keydown', []);
+    extractBtn.disabled = false;
+    extractBtn.click();
+    await new Promise(r => setTimeout(r, 560));
+    assert.match(comp.editor.textContent, /todo-cli\.py/);
+    assert.equal(extractBtn.textContent, '已填入输入框，请按回车发送');
+
+    // Test exception recovery: throwing inside click must not leave extract button stuck disabled permanently
+    comp.editor.textContent = '';
+    const badSendBtn = new MiniElement('button', { 'data-testid': 'send-button', 'aria-label': '发送消息' });
+    badSendBtn._rect = { left: 860, top: 658, width: 28, height: 28, right: 888, bottom: 686 };
+    badSendBtn.click = () => { throw new Error('simulated click failure'); };
+    comp.row.append(badSendBtn);
+    extractBtn.disabled = false;
+    extractBtn.click();
+    await new Promise(r => setTimeout(r, 240));
+    assert.equal(extractBtn.textContent, '未找到输入框');
   });
 });
 

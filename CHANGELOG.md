@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.13 — 2026-12-02
+
+- **修复待办弹窗「✦ 整理当前对话」在 Antigravity `2.36.0` 下无法自动发送提取指令的根因**：
+  - 根因定位：Antigravity `2.36.0` 的语音备忘按钮带有 `data-tooltip-id="input-send-button-record-tooltip"` 且在 DOM 顺序中位于真正的发送按钮 `[data-testid="send-button"]` 之前，导致旧版逗号分隔的单个 `querySelector` 按 DOM 顺序误点了「录制语音备忘」而非「发送消息」。
+  - `compat/inline-widget.cjs` 新增按严格优先级查找并隔离当前输入盒的 `findExtractSendButton()`，显式排除 `record`/`voice`/`mic`/`cancel`/`stop` 及「录制/语音/取消/停止」按钮，并支持 `host-i18n` 繁体「發送」与不区分大小写的 `send` `aria-label` 回退。
+  - 加固 `triggerExtractFromChat()` 提交流程：新增 `ClipboardEvent('paste')` 回退与 NBSP/零宽字符归一化校验（避免 Lexical 字符变形导致重复粘贴）、最多 240ms 轮询等待 React 启用发送按钮（兼容生成中排队发送）、内置完整 `todo-cli.py sync --source ai --json` 参数示例（旧会话无需依赖规则也能一次写入）、全程异常恢复与切会话中止保护；若极端情况下无发送按钮且 `Enter` 未提交，则诚实提示「已填入输入框，请按回车发送」而非误报已发送。
+  - `compat/i18n.cjs` 补齐三语 `todoExtractFilled` 词条；`sidecars/panel/tests/side-question-card.test.mjs` 新增 Antigravity `2.36.0` DOM 顺序、异步轮询、NBSP 归一化、嵌套子代理隔离、繁体回退与异常恢复回归测试。
+
 ## 0.9.12 — 2026-12-01
 
 - **产品定位升级：移除聊天区步骤卡片，改造为「全局待办事项整理清单（AI + 手动双录入）」**：

@@ -609,6 +609,7 @@ module.exports = function installAgPulseInlineWidget() {
     if(!found){
       stopDensityMotion();densityFrame=null;densityProbe=null;compactProbe=null;composer=null;resizeObserver?.disconnect();
       if(node){
+        clearTimeout(todoExtractTimer);todoExtractTimer=null;
         hide();usageDashboard?.dispose();usageDashboard=null;updateMenu?.dispose();updateMenu=null;themeController?.dispose();themeController=null;
         node.remove();node=null;root=null;
         // A disposed dialog cannot be reused with its old strip/listeners.
@@ -1037,8 +1038,47 @@ module.exports = function installAgPulseInlineWidget() {
       renderTodos(data?.todos,true);
     }
   }
+  const EXTRACT_BLOCK_TOKEN_RE=/(?:^|[^a-z])(?:record|voice|mic|cancel|stop)(?:[^a-z]|$)/i;
+  const EXTRACT_BLOCK_ARIA_RE=/(?:^|[^a-z])(?:record|voice|mic|cancel|stop)(?:[^a-z]|$)|语音|語音|录制|錄製|取消|停止/i;
+  const EXTRACT_SEND_ARIA_RE=/(?:^|[^a-z])send(?:[^a-z]|$)|发送|發送|傳送/i;
+  const normalizeEditorText=s=>String(s||'').replace(/[\u200b\ufeff]/g,'').replace(/\u00a0/g,' ');
+  function findExtractSendButton(scope){
+    if(!scope)return null;
+    const enforceBoxOwner=Boolean(scope.matches?.('[data-testid="agent-input-box"]'));
+    const isDisqualified=(b)=>{
+      if(!b||b.disabled||b.getAttribute?.('aria-disabled')==='true')return true;
+      if(b.closest?.('#'+ID)||!visibleHostElement(b))return true;
+      if(enforceBoxOwner&&b.closest?.('[data-testid="agent-input-box"]')!==scope)return true;
+      const tid=b.getAttribute?.('data-testid')||'';
+      const tip=b.getAttribute?.('data-tooltip-id')||'';
+      const aria=b.getAttribute?.('aria-label')||'';
+      if(EXTRACT_BLOCK_TOKEN_RE.test(`${tid} ${tip}`))return true;
+      if(EXTRACT_BLOCK_ARIA_RE.test(aria))return true;
+      return false;
+    };
+    // Search in strict selector priority order (never a single comma-separated
+    // querySelector, because DOM order would let the voice-record button with
+    // data-tooltip-id="input-send-button-record-tooltip" win over send-button).
+    const selectors=[
+      '[data-testid="send-button"]',
+      '[data-testid="input-send-button"]',
+      '[data-tooltip-id="input-send-button-send-tooltip"]',
+    ];
+    for(const sel of selectors){
+      for(const candidate of scope.querySelectorAll(sel)){
+        if(!isDisqualified(candidate))return candidate;
+      }
+    }
+    for(const candidate of scope.querySelectorAll('button[aria-label],[role="button"][aria-label]')){
+      if(isDisqualified(candidate))continue;
+      const aria=candidate.getAttribute?.('aria-label')||'';
+      if(EXTRACT_SEND_ARIA_RE.test(aria))return candidate;
+    }
+    return null;
+  }
   async function triggerExtractFromChat(btn){
     if(!btn||btn.disabled)return;
+    clearTimeout(todoExtractTimer);todoExtractTimer=null;
     btn.disabled=true;
     const flash=(labelText)=>{
       clearTimeout(todoExtractTimer);
@@ -1046,40 +1086,103 @@ module.exports = function installAgPulseInlineWidget() {
       btn.disabled=true;
       todoExtractTimer=setTimeout(()=>{
         todoExtractTimer=null;
+        if(disposed||!btn.isConnected)return;
         btn.disabled=false;
         btn.textContent=t('todoExtract');
       },2200);
     };
-    const box=composer?.box||document.querySelector('[data-testid="agent-input-box"]')||document.getElementById('antigravity.agentSidePanelInputBox');
-    const editor=composer?.editor||box?.querySelector('[contenteditable="true"]');
-    if(!editor||!visibleHostElement(editor)){flash(t('todoExtractFailed'));return;}
-    const existing=(editor.textContent||'').trim();
-    if(existing){flash(t('todoExtractDraft'));return;}
-    const cliPath='~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py';
-    const prompt=language.language==='en'
-      ?`Please organize the actionable follow-up items from this conversation into the global Antigravity Pulse todo list using python3 ${cliPath} sync --source ai, and summarize what was added or updated.`
-      :(language.language==='zh-TW'
-        ?`請把目前對話中需要跟進的待辦事項整理並同步到 Antigravity Pulse 全域待辦清單（使用 python3 ${cliPath} sync --source ai），並簡述新增或更新了哪些條目。`
-        :`请把当前对话中需要跟进的待办事项整理并同步到 Antigravity Pulse 全局待办清单（使用 python3 ${cliPath} sync --source ai），并简述新增或更新了哪些条目。`);
-    editor.focus();
-    const sel=window.getSelection();
-    if(sel){const range=document.createRange();range.selectNodeContents(editor);range.collapse(false);sel.removeAllRanges();sel.addRange(range);}
-    document.execCommand?.('insertText',false,prompt);
-    await new Promise(r=>setTimeout(r,60));
-    if(disposed||!editor.isConnected){btn.disabled=false;return;}
-    if(!(editor.textContent||'').includes(prompt)){
-      editor.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertText',data:prompt,bubbles:true,cancelable:true}));
+    try{
+      const fallbackBox=document.querySelector('[data-testid="agent-input-box"]')||document.getElementById('antigravity.agentSidePanelInputBox');
+      const editor=composer?.editor||fallbackBox?.querySelector('[contenteditable="true"]');
+      if(!editor||!visibleHostElement(editor)){flash(t('todoExtractFailed'));return;}
+      const existing=normalizeEditorText(editor.textContent).trim();
+      if(existing){flash(t('todoExtractDraft'));return;}
+      const startConv=conversationId();
+      const aborted=()=>disposed||!editor.isConnected||!btn.isConnected||conversationId()!==startConv;
+      const cliPath='~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py';
+      const jsonSchema=`'[{"title":"...","group":"...","priority":"high|normal|low","note":"...","done":false}]'`;
+      const cmd=`python3 ${cliPath} sync --source ai --json ${jsonSchema}`;
+      const prompt=language.language==='en'
+        ?`Please organize the actionable follow-up items from this conversation into the global Antigravity Pulse todo list by running \`${cmd}\`, then summarize what was added or updated.`
+        :(language.language==='zh-TW'
+          ?`請把目前對話中需要跟進的待辦事項整理並同步到 Antigravity Pulse 全域待辦清單，直接執行 \`${cmd}\`，完成後簡述新增或更新了哪些條目。`
+          :`请把当前对话中需要跟进的待办事项整理并同步到 Antigravity Pulse 全局待办清单，直接运行 \`${cmd}\`，完成后简述新增或更新了哪些条目。`);
+      const normPrompt=normalizeEditorText(prompt);
+      const hasPrompt=()=>{
+        const norm=normalizeEditorText(editor.textContent);
+        return norm.includes(normPrompt)||norm.includes('todo-cli.py');
+      };
+      const focusEnd=()=>{
+        editor.focus();
+        const sel=window.getSelection?.();
+        if(sel&&typeof document.createRange==='function'){
+          const range=document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      };
+      focusEnd();
+      try{document.execCommand?.('insertText',false,prompt);}catch{}
+      await new Promise(r=>setTimeout(r,60));
+      if(aborted()){btn.disabled=false;return;}
+      if(!hasPrompt()&&typeof ClipboardEvent==='function'&&typeof DataTransfer==='function'){
+        try{
+          focusEnd();
+          const dt=new DataTransfer();
+          dt.setData('text/plain',prompt);
+          editor.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
+        }catch{}
+        await new Promise(r=>setTimeout(r,80));
+        if(aborted()){btn.disabled=false;return;}
+      }
+      if(!hasPrompt()&&typeof InputEvent==='function'){
+        try{
+          focusEnd();
+          editor.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertText',data:prompt,bubbles:true,cancelable:true}));
+        }catch{}
+        await new Promise(r=>setTimeout(r,120));
+        if(aborted()){btn.disabled=false;return;}
+      }
+      if(!hasPrompt()){flash(t('todoExtractFailed'));return;}
+      const currentBox=editor.closest?.('[data-testid="agent-input-box"]')||editor.closest?.('[id="antigravity.agentSidePanelInputBox"]')||composer?.box||composer?.row?.parentElement||composer?.row||null;
+      let sendBtn=null;
+      for(let attempt=0;attempt<6;attempt++){
+        sendBtn=findExtractSendButton(currentBox);
+        if(sendBtn)break;
+        if(attempt<5){
+          await new Promise(r=>setTimeout(r,40));
+          if(aborted()){btn.disabled=false;return;}
+        }
+      }
+      if(sendBtn){
+        sendBtn.click();
+        flash(t('todoExtractSent'));
+        clearTimeout(todoHideTimer);
+        todoHideTimer=setTimeout(()=>{todoHideTimer=null;if(!disposed&&cardName==='todos')hide();},450);
+        return;
+      }
+      editor.focus();
+      if(typeof KeyboardEvent==='function'){
+        try{editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));}catch{}
+      }
+      await new Promise(r=>setTimeout(r,120));
+      if(aborted()){btn.disabled=false;return;}
+      if(!hasPrompt()){
+        flash(t('todoExtractSent'));
+        clearTimeout(todoHideTimer);
+        todoHideTimer=setTimeout(()=>{todoHideTimer=null;if(!disposed&&cardName==='todos')hide();},450);
+      }else{
+        editor.focus();
+        flash(t('todoExtractFilled'));
+        clearTimeout(todoHideTimer);
+        todoHideTimer=setTimeout(()=>{todoHideTimer=null;if(!disposed&&cardName==='todos')hide();},900);
+      }
+    }catch{
+      if(!disposed&&btn.isConnected)flash(t('todoExtractFailed'));
+      else btn.disabled=false;
     }
-    await new Promise(r=>setTimeout(r,120));
-    if(disposed||!editor.isConnected){btn.disabled=false;return;}
-    if(!(editor.textContent||'').includes(prompt)){flash(t('todoExtractFailed'));return;}
-    const currentBox=editor.closest('[data-testid="agent-input-box"]')||editor.closest('[id="antigravity.agentSidePanelInputBox"]')||box;
-    const sendBtn=currentBox?.querySelector('[data-testid="input-send-button"],[data-testid="send-button"],[data-tooltip-id*="send-button"],button[aria-label*="Send"],button[aria-label*="发送"],button[aria-label*="傳送"]');
-    if(sendBtn&&!sendBtn.disabled)sendBtn.click();
-    else editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));
-    flash(t('todoExtractSent'));
-    clearTimeout(todoHideTimer);
-    todoHideTimer=setTimeout(()=>{todoHideTimer=null;if(!disposed&&cardName==='todos')hide();},450);
   }
   function renderTodos(todos,force=false){
     clearInlineChatCards();
