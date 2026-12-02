@@ -1284,9 +1284,14 @@ module.exports = function installAgPulseInlineWidget() {
         `</div>`;
       }
       const metaBadges=[];
+      if(!item.done&&item.status&&item.status!=='todo'){
+        const stKey={in_progress:'boardStatusInProgress',review:'boardStatusReview',blocked:'boardStatusBlocked'}[item.status];
+        if(stKey)metaBadges.push(`<span class="todo-badge${item.status==='blocked'?' high':' ai'}">${escHtml(t(stKey))}</span>`);
+      }
       if(item.priority==='high')metaBadges.push(`<span class="todo-badge high">${escHtml(t('todoPriorityHigh'))}</span>`);
       else if(item.priority==='low')metaBadges.push(`<span class="todo-badge low">${escHtml(t('todoPriorityLow'))}</span>`);
       if(item.group)metaBadges.push(`<span class="todo-badge">#${escHtml(item.group)}</span>`);
+      if(item.assigneeConversationId)metaBadges.push(`<span class="todo-badge">@${escHtml(item.assigneeTitle||item.assigneeConversationId.slice(0,8))}</span>`);
       if(item.source==='ai')metaBadges.push(`<span class="todo-badge ai">✦ ${escHtml(t('todoSourceAi'))}</span>`);
       const metaHtml=metaBadges.length?`<div class="todo-meta">${metaBadges.join('')}</div>`:'';
       const noteHtml=item.note?`<div class="todo-note">${escHtml(item.note)}</div>`:'';

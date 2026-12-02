@@ -2,12 +2,22 @@
 trigger: always_on
 ---
 
-# Antigravity Pulse 展示与待办整理约定
+# Antigravity Pulse 共享黑板、总控派发与展示约定
 
 - 调用 `run_command` 时，`toolSummary` 优先填写 6–16 字的简明中文意图（如 `查询数据库表结构`、`运行全套单元测试`），不加 `命令:` 前缀。
 - 多步任务直接使用宿主原生 `update_steps` / `update_focus` 同步进度，执行工具期间静默连续推进，不每调一次工具就刷过渡段落。
-- 当用户要求「整理待办 / 记到待办清单 / 同步待办 / 查看或勾选待办」时，使用全局待办 CLI（`python3 ~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py`）读写共享清单，底部状态栏会实时同步显示：
-  - 查看待办：`python3 ~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py list --all --json`
-  - 单条录入：`python3 ~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py add "<标题>" --group "<分组>" --priority high|normal|low --note "<备注>" --source ai`
-  - 批量整理同步（自动按标题去重/合并/勾选完成）：`python3 ~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py sync --source ai --json '[{"title":"...","group":"...","priority":"high|normal|low","note":"...","done":false}]'`
-  - 勾选完成/取消/删除：`done <id>`、`undone <id>`、`remove <id>`、`clear-done`。
+- 统一共享黑板 CLI：`CLI="python3 ~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py"`（右侧原生 **Antigravity Pulse** 共享黑板标签页与底部状态栏均实时同步）：
+  - **查看黑板全貌**：`$CLI board --json`（总控、各状态计数、指派关系、最新回报与动态流）；精简列表用 `$CLI list --all --json`。
+  - **查看本地可派发对话与实时运行态**：`$CLI conversations --json`（返回各对话 `id`、`title`、`running`、`runState`）。
+  - **指定总控对话**：`$CLI coordinator set --current`（把当前对话设为总控）或 `$CLI coordinator set <conversation_id>`。
+  - **录入 / 批量整理待办**：
+    - 单条录入：`$CLI add "<标题>" --group "<分组>" --priority high|normal|low --note "<备注>" --source ai`
+    - 批量去重同步：`$CLI sync --source ai --json '[{"title":"...","group":"...","priority":"high|normal|low","note":"...","done":false}]'`
+  - **总控分配并派发任务给具体对话**（自动通过官方 `agentapi` 下发任务卡并附带回报命令）：
+    - 派发已有待办给已有对话：`$CLI dispatch <id> --to <conversation_id> --instruction "<具体要求>"`
+    - 一步新建并派发给已有对话：`$CLI dispatch --title "<标题>" --priority high --group "<分组>" --to <conversation_id> --instruction "<具体要求>"`
+    - 新建专项对话并派发：`$CLI dispatch <id> --new-title "<新对话标题>" --model flash --instruction "<具体要求>"`
+    - 仅指派暂不发消息：`$CLI assign <id> --to <conversation_id>`
+  - **执行对话回报进展 / 阻塞 / 完工并唤醒总控**：
+    - `$CLI report <id> --status done|review|blocked|in_progress --message "<简短结果>" --notify-coordinator`
+  - **快捷勾选与清理**：`done <id>`、`undone <id>`、`remove <id>`、`clear-done`。

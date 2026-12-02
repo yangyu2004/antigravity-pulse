@@ -132,6 +132,158 @@ class TodoCliTests(unittest.TestCase):
             self.assertEqual(listed['activeCount'], 2)
             self.assertEqual({x['title'] for x in listed['items']}, {'跨进程互通测试', 'Node 写入项'})
 
+    def test_blackboard_coordinator_assign_dispatch_report_and_conversations(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        coord_id = '11111111-1111-1111-1111-111111111111'
+        worker_id = '22222222-2222-2222-2222-222222222222'
+        spawned_id = '33333333-3333-3333-3333-333333333333'
+        rpc_log = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                rpc_log.append((self.path, self.headers.get('x-antigravity-csrf-token'), body))
+                if self.path.endswith('/ListConversations'):
+                    resp = {'conversations': [
+                        {'id': coord_id, 'annotations': {'title': '总控对话'}, 'state': {'runState': 'RUN_STATE_IDLE'}},
+                        {'id': worker_id, 'annotations': {'title': '运维群对话'}, 'state': {'runState': 'RUN_STATE_RUNNING'}},
+                    ]}
+                elif self.path.endswith('/GetConversation'):
+                    cid = body.get('conversationId')
+                    title = '总控对话' if cid == coord_id else '运维群对话'
+                    resp = {'id': cid, 'annotations': {'title': title}, 'state': {'runState': 'RUN_STATE_IDLE'}}
+                elif self.path.endswith('/CreateConversation'):
+                    resp = {'conversation': {'id': spawned_id, 'annotations': {'title': body.get('title', '')}, 'state': {'runState': 'RUN_STATE_RUNNING'}}}
+                else:
+                    resp = {}
+                data = json.dumps(resp).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                file = tmp_path / 'todos.json'
+                agentapi_log = tmp_path / 'agentapi.jsonl'
+                fake_exe = tmp_path / 'fake_agentapi.py'
+                fake_exe.write_text(
+                    '#!/usr/bin/env python3\n'
+                    'import json, os, sys\n'
+                    f'with open({str(agentapi_log)!r}, "a", encoding="utf-8") as fh:\n'
+                    '    fh.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")\n',
+                    encoding='utf-8',
+                )
+                fake_exe.chmod(0o755)
+                env = {
+                    **os.environ,
+                    'ANTIGRAVITY_LS_ADDRESS': f'127.0.0.1:{port}',
+                    'ANTIGRAVITY_CSRF_TOKEN': 'tok-123',
+                    'ANTIGRAVITY_AGENTAPI_EXE': str(fake_exe),
+                    'ANTIGRAVITY_CONVERSATION_ID': coord_id,
+                }
+
+                # Reject non-loopback LS address on both conversations AND dispatch (no orphan created!)
+                bad_env = {**env, 'ANTIGRAVITY_LS_ADDRESS': 'example.com:8080'}
+                r_bad = subprocess.run([sys.executable, str(CLI), '--file', str(file), 'conversations'], capture_output=True, text=True, env=bad_env)
+                self.assertNotEqual(r_bad.returncode, 0)
+                self.assertIn('loopback', r_bad.stderr)
+                r_bad_disp = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'dispatch',
+                    '--title', '不应产生孤儿待办', '--to', worker_id,
+                ], capture_output=True, text=True, env=bad_env)
+                self.assertNotEqual(r_bad_disp.returncode, 0)
+                self.assertFalse(file.exists(), 'Failed upfront validation must not create orphan todos.json')
+                r_bad_model = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'dispatch',
+                    '--title', '非法模型名', '--new-title', '新对话', '--model', 'bad model with spaces!',
+                ], capture_output=True, text=True, env=env)
+                self.assertNotEqual(r_bad_model.returncode, 0)
+                self.assertFalse(file.exists())
+
+                # List conversations
+                r_convs = subprocess.run([sys.executable, str(CLI), '--file', str(file), 'conversations', '--json'], capture_output=True, text=True, env=env)
+                self.assertEqual(r_convs.returncode, 0, r_convs.stderr)
+                convs = json.loads(r_convs.stdout)['conversations']
+                self.assertEqual(len(convs), 2)
+                self.assertTrue(convs[1]['running'])
+
+                # Set coordinator using --current
+                r_coord = subprocess.run([sys.executable, str(CLI), '--file', str(file), 'coordinator', 'set', '--current', '--json'], capture_output=True, text=True, env=env)
+                self.assertEqual(r_coord.returncode, 0, r_coord.stderr)
+                self.assertEqual(json.loads(r_coord.stdout)['coordinator']['title'], '总控对话')
+
+                # Dispatch new todo to existing conversation
+                r_disp = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'dispatch',
+                    '--title', '清理1号机外链', '--priority', 'high', '--group', '运维',
+                    '--to', worker_id, '--instruction', '先只读核对', '--json',
+                ], capture_output=True, text=True, env=env)
+                self.assertEqual(r_disp.returncode, 0, r_disp.stderr)
+                disp = json.loads(r_disp.stdout)
+                todo_id = disp['todoId']
+                self.assertEqual(disp['conversationId'], worker_id)
+                self.assertEqual(disp['item']['status'], 'in_progress')
+
+                # Dispatch spawning a new conversation
+                r_spawn = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'dispatch',
+                    '--title', '重构监控脚本', '--new-title', '专项：监控脚本重构', '--model', 'pro', '--json',
+                ], capture_output=True, text=True, env=env)
+                self.assertEqual(r_spawn.returncode, 0, r_spawn.stderr)
+                self.assertEqual(json.loads(r_spawn.stdout)['conversationId'], spawned_id)
+
+                # Worker reports completion and notifies coordinator
+                worker_env = {**env, 'ANTIGRAVITY_CONVERSATION_ID': worker_id}
+                r_rep = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'report', todo_id,
+                    '--status', 'done', '--message', '17篇外链已全部关闭', '--notify-coordinator', '--json',
+                ], capture_output=True, text=True, env=worker_env)
+                self.assertEqual(r_rep.returncode, 0, r_rep.stderr)
+                rep = json.loads(r_rep.stdout)
+                self.assertTrue(rep['notified'])
+                self.assertEqual(rep['item']['status'], 'done')
+                self.assertTrue(rep['item']['done'])
+
+                # Verify list --status done works without requiring --all/--done
+                r_done_list = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'list', '--status', 'done', '--json',
+                ], capture_output=True, text=True, env=env)
+                self.assertEqual(r_done_list.returncode, 0, r_done_list.stderr)
+                self.assertEqual(len(json.loads(r_done_list.stdout)['items']), 1)
+
+                # Verify agentapi calls use --title= and -- before positional args
+                calls = [json.loads(line) for line in agentapi_log.read_text(encoding='utf-8').splitlines()]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][:2], ['agentapi', 'send-message'])
+                self.assertIn('--', calls[0])
+                self.assertIn(worker_id, calls[0])
+                self.assertIn(coord_id, calls[1])
+                self.assertIn('17篇外链已全部关闭', calls[1][-1])
+
+                # Board overview JSON
+                r_board = subprocess.run([sys.executable, str(CLI), '--file', str(file), 'board', '--all', '--json'], capture_output=True, text=True, env=env)
+                self.assertEqual(r_board.returncode, 0, r_board.stderr)
+                board = json.loads(r_board.stdout)
+                self.assertEqual(board['statusCounts']['done'], 1)
+                self.assertEqual(board['statusCounts']['in_progress'], 1)
+                self.assertGreaterEqual(len(board['events']), 4)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()

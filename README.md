@@ -1,13 +1,14 @@
-# Antigravity Pulse (Organized Todos, Quota Monitor & Host UI Localization)
+# Antigravity Pulse (Shared Blackboard, Multi-Chat Dispatch, Quota Monitor & Localization)
 
-适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.36.0`）的全局待办事项整理清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件，基于 MIT 协议开源。
+适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.37.0`）的**右侧原生共享任务黑板（总控跨对话派发）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件，基于 MIT 协议开源。
 
 ## 核心特性
 
-1. **全局待办事项整理清单（AI + 手动双录入，与官方步骤卡片彻底互补）**
-   - 不再在对话消息区插入与官方原生 `update_steps` 重叠的步骤卡片；将底栏胶囊升级为**跨窗口共享、持久化落盘的全局待办清单**。
-   - **手动整理**：点击底栏「待办」胶囊即可新增待办、设优先级（高/普通/低）、打分组标签、双击行内编辑、勾选完成、按状态/分组/AI 来源筛选及一键清理已完成。
-   - **AI 同步录入**：内置跨平台 CLI（`compat/todo-cli.py` / `manage.py todo`）与 [`rules/AGENTS.md`](rules/AGENTS.md) 约定；点弹窗底部的「✦ 整理当前对话」或在对话中直接让 AI 整理待办，AI 自动按标题去重合并写入 `todos.json`，底栏实时同步更新。
+1. **右侧原生「共享任务黑板」（类蜂群看板 · 零调试端口依赖 · 更新永不消失）**
+   - 直接挂载为 Antigravity 官方原生右侧 Tab（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），**不依赖 `--remote-debugging-port`**，客户端自动更新重启后依然常驻可用。
+   - **总控跨对话派发**：指定任意对话为「总控对话」，在黑板上或总控对话中通过 CLI（`compat/todo-cli.py`）查看全部本地对话及实时运行态，将待办一键派发给**已有具体对话**（`agentapi send-message`）或**新建专项对话**（`CreateConversation`）。
+   - **状态流转、进度回报与一键跳转**：支持五态管理（待分配 / 进行中 / 待验收 / 阻塞 / 已完成）、执行对话回报进展并反向唤醒总控（`report --notify-coordinator`）、黑板动态时间线，以及点击任意任务或动态一键跳转到目标对话。
+   - 顶部常驻精简 `TPS / 缓存 / 上下文 / 5h / 周` 指标条，随时切换完整「指标详情」视图；若通过 `Antigravity (Pulse)` 启动，底栏浮条与全界面汉化同步共存并共享同一份黑板数据。
 2. **Token 吞吐率、缓存命中率与配额监控**
    - 在输入框模型选择栏旁实时显示**生成速率（`tok/s`）**、**缓存命中率**、**上下文窗口占用**，以及 **5 小时 / 周配额详情**与本机 Token 用量热力图，支持**简/繁中文与英文一键切换**。
 3. **新建中文对话标题自动重命名**

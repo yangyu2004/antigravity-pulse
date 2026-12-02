@@ -35,6 +35,7 @@ async function entryFixture(host,url,selection=false){
     'history.mjs':{SessionHistory:class{}},'transcript.mjs':{TranscriptReader:class{},transcriptBrainRoot:()=>''},
     'task-monitor.mjs':{TaskMonitor:class{async snapshot(){return null;}}},
     'title-renamer.mjs':{TitleRenamer:class{maybeSync(){} dispose(){}}},
+    'conversations.mjs':{ConversationBroker:class{capabilities(){return {canList:false,canCreate:false,canDispatch:false};} async listConversations(){return {available:false,conversations:[]};} async dispatchTodo(){return {ok:true};} async reportTodo(){return {ok:true};} async sendDigestToCoordinator(){return {ok:true};}},safeBoardErrorMessage:()=>'Blackboard action failed'},
     'client.mjs':{IdeClient:class{}},'runtime.mjs':{ideTargets:async()=>({targets:[],port:0})},
   };
   const entry=new SourceTextModule(source,{context,identifier:url,initializeImportMeta(meta){meta.url=url;}});

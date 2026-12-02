@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dependency-free CLI for the Antigravity Pulse global todo list (shared with UI & AI)."""
+"""Dependency-free CLI for the Antigravity Pulse shared blackboard & todo list."""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -8,8 +8,11 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 SCHEMA_VERSION = 1
@@ -17,14 +20,38 @@ MAX_ITEMS = 200
 MAX_TITLE_LEN = 140
 MAX_GROUP_LEN = 24
 MAX_NOTE_LEN = 240
+MAX_ASSIGNEE_TITLE_LEN = 80
+MAX_REPORT_MSG_LEN = 300
+MAX_AUTHOR_LEN = 48
+MAX_REPORTS_PER_ITEM = 15
+MAX_EVENTS = 80
 MAX_SYNC_BATCH = 50
 LOCK_TIMEOUT_SEC = 5.0
 STALE_LOCK_SEC = 15.0
 REAP_STALE_SEC = 10.0
 VALID_PRIORITIES = ('high', 'normal', 'low')
 VALID_SOURCES = ('manual', 'ai')
+VALID_STATUSES = ('todo', 'in_progress', 'review', 'blocked', 'done')
+VALID_EVENT_TYPES = ('dispatch', 'report', 'assign', 'status', 'coordinator', 'note')
+STATUS_LABELS = {
+    'todo': '待分配',
+    'in_progress': '进行中',
+    'review': '待验收',
+    'blocked': '阻塞',
+    'done': '已完成',
+}
 PRIORITY_RANK = {'high': 0, 'normal': 1, 'low': 2}
 GUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
+LS_ADDR_RE = re.compile(r'^(?:http://)?(127\.0\.0\.1|localhost|\[::1\]):(\d+)$', re.I)
+ASCII_TOKEN_RE = re.compile(r'^[\x21-\x7e]+$')
+SAFE_MODEL_RE = re.compile(r'^[a-z0-9._:/-]{1,80}$', re.I)
+MAX_RPC_BYTES = 1024 * 1024
+DEFAULT_INSTALLED_CLI = '~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py'
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, 'Redirects are disabled for local loopback RPC', headers, fp)
 
 
 def _load_platform_paths():
@@ -194,8 +221,87 @@ def _sort_items(items):
     )
 
 
+def _empty_coordinator():
+    return {'conversationId': None, 'title': '', 'updatedAt': None}
+
+
 def _empty_doc():
-    return {'schema': SCHEMA_VERSION, 'revision': 0, 'updatedAt': None, 'items': []}
+    return {
+        'schema': SCHEMA_VERSION,
+        'revision': 0,
+        'updatedAt': None,
+        'coordinator': _empty_coordinator(),
+        'items': [],
+        'events': [],
+    }
+
+
+def _sanitize_coordinator(raw):
+    if not isinstance(raw, dict):
+        return _empty_coordinator()
+    cid = _normalize_conv_id(raw.get('conversationId'))
+    if not cid:
+        return _empty_coordinator()
+    return {
+        'conversationId': cid,
+        'title': _clean_text(raw.get('title', ''), MAX_ASSIGNEE_TITLE_LEN),
+        'updatedAt': raw.get('updatedAt') if isinstance(raw.get('updatedAt'), str) else None,
+    }
+
+
+def _sanitize_report(raw, fallback_iso):
+    if not isinstance(raw, dict):
+        return None
+    message = _clean_text(raw.get('message', ''), MAX_REPORT_MSG_LEN)
+    if not message:
+        return None
+    rid = raw.get('id')
+    if not isinstance(rid, str) or not re.match(r'^[a-zA-Z0-9_-]{4,64}$', rid.strip()):
+        rid = uuid.uuid4().hex[:8]
+    else:
+        rid = rid.strip()
+    status = raw.get('status') if raw.get('status') in VALID_STATUSES else None
+    return {
+        'id': rid,
+        'at': raw.get('at') if isinstance(raw.get('at'), str) else fallback_iso,
+        'status': status,
+        'conversationId': _normalize_conv_id(raw.get('conversationId')),
+        'author': _clean_text(raw.get('author', ''), MAX_AUTHOR_LEN),
+        'message': message,
+    }
+
+
+def _sanitize_event(raw, fallback_iso):
+    if not isinstance(raw, dict):
+        return None
+    etype = raw.get('type') if raw.get('type') in VALID_EVENT_TYPES else 'note'
+    eid = raw.get('id')
+    if not isinstance(eid, str) or not re.match(r'^[a-zA-Z0-9_-]{4,64}$', eid.strip()):
+        eid = uuid.uuid4().hex[:8]
+    else:
+        eid = eid.strip()
+    tid = raw.get('todoId')
+    todo_id = tid.strip() if isinstance(tid, str) and re.match(r'^[a-zA-Z0-9_-]{4,64}$', tid.strip()) else None
+    return {
+        'id': eid,
+        'type': etype,
+        'todoId': todo_id,
+        'todoTitle': _clean_text(raw.get('todoTitle', ''), MAX_TITLE_LEN),
+        'fromConversationId': _normalize_conv_id(raw.get('fromConversationId')),
+        'toConversationId': _normalize_conv_id(raw.get('toConversationId')),
+        'toTitle': _clean_text(raw.get('toTitle', ''), MAX_ASSIGNEE_TITLE_LEN),
+        'status': raw.get('status') if raw.get('status') in VALID_STATUSES else None,
+        'message': _clean_text(raw.get('message', ''), MAX_REPORT_MSG_LEN),
+        'at': raw.get('at') if isinstance(raw.get('at'), str) else fallback_iso,
+    }
+
+
+def _push_event(doc, now_iso, **kwargs):
+    events = doc.setdefault('events', [])
+    ev = _sanitize_event({'id': uuid.uuid4().hex[:8], 'at': now_iso, **kwargs}, now_iso)
+    if ev is not None:
+        events.insert(0, ev)
+        del events[MAX_EVENTS:]
 
 
 def _read_doc(path: Path):
@@ -221,31 +327,62 @@ def _read_doc(path: Path):
         if item_id in seen:
             item_id = uuid.uuid4().hex[:8]
         seen.add(item_id)
-        done = entry.get('done') is True
+        raw_status = entry.get('status') if entry.get('status') in VALID_STATUSES else None
+        done = (raw_status == 'done') if raw_status is not None else (entry.get('done') is True)
+        status = 'done' if done else (raw_status or 'todo')
         created = entry.get('createdAt') if isinstance(entry.get('createdAt'), str) else now_iso
         updated = entry.get('updatedAt') if isinstance(entry.get('updatedAt'), str) else created
         completed = (entry.get('completedAt') if isinstance(entry.get('completedAt'), str) else updated) if done else None
+        assignee_id = _normalize_conv_id(entry.get('assigneeConversationId'))
+        assignee_title = _clean_text(entry.get('assigneeTitle', ''), MAX_ASSIGNEE_TITLE_LEN) if assignee_id else ''
+        dispatched_at = entry.get('dispatchedAt') if isinstance(entry.get('dispatchedAt'), str) else None
+        dcount = entry.get('dispatchCount')
+        dispatch_count = dcount if type(dcount) is int and dcount >= 0 else 0
+        reports = []
+        if isinstance(entry.get('reports'), list):
+            for r in entry['reports']:
+                clean_r = _sanitize_report(r, updated)
+                if clean_r:
+                    reports.append(clean_r)
+                if len(reports) >= MAX_REPORTS_PER_ITEM:
+                    break
         items.append({
             'id': item_id,
             'title': title,
             'done': done,
+            'status': status,
             'priority': entry.get('priority') if entry.get('priority') in VALID_PRIORITIES else 'normal',
             'group': _clean_text(entry.get('group', ''), MAX_GROUP_LEN),
             'note': _clean_text(entry.get('note', ''), MAX_NOTE_LEN),
             'source': entry.get('source') if entry.get('source') in VALID_SOURCES else 'manual',
             'conversationId': _normalize_conv_id(entry.get('conversationId')),
+            'assigneeConversationId': assignee_id,
+            'assigneeTitle': assignee_title,
+            'dispatchedAt': dispatched_at,
+            'dispatchCount': dispatch_count,
+            'reports': reports,
             'createdAt': created,
             'updatedAt': updated,
             'completedAt': completed,
         })
         if len(items) >= MAX_ITEMS:
             break
+    events = []
+    if isinstance(raw.get('events'), list):
+        for ev in raw['events']:
+            clean_ev = _sanitize_event(ev, now_iso)
+            if clean_ev:
+                events.append(clean_ev)
+            if len(events) >= MAX_EVENTS:
+                break
     rev = raw.get('revision')
     return {
         'schema': SCHEMA_VERSION,
-        'revision': rev if isinstance(rev, int) and rev >= 0 else 0,
+        'revision': rev if type(rev) is int and rev >= 0 else 0,
         'updatedAt': raw.get('updatedAt') if isinstance(raw.get('updatedAt'), str) else None,
+        'coordinator': _sanitize_coordinator(raw.get('coordinator')),
         'items': _sort_items(items),
+        'events': events,
     }
 
 
@@ -298,19 +435,144 @@ def _bump_and_save(path: Path, doc):
     return doc
 
 
+# --- Antigravity Local ConversationService & agentapi Helpers ---
+
+def _ls_endpoint():
+    raw_addr = (os.environ.get('ANTIGRAVITY_LS_ADDRESS') or '').strip()
+    csrf = (os.environ.get('ANTIGRAVITY_CSRF_TOKEN') or '').strip()
+    if not raw_addr or not csrf:
+        raise RuntimeError('Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN in environment')
+    if not ASCII_TOKEN_RE.match(csrf):
+        raise RuntimeError('Invalid ANTIGRAVITY_CSRF_TOKEN format')
+    m = LS_ADDR_RE.match(raw_addr)
+    if not m:
+        raise RuntimeError('ANTIGRAVITY_LS_ADDRESS must be a loopback host:port')
+    host = m.group(1)
+    port = int(m.group(2))
+    if port < 1 or port > 65535:
+        raise RuntimeError('Invalid ANTIGRAVITY_LS_ADDRESS port')
+    return f'http://{host}:{port}', csrf
+
+
+def _call_conversation_service(method: str, body: dict):
+    base_url, csrf = _ls_endpoint()
+    url = f'{base_url}/product.v1.ConversationService/{method}'
+    data = json.dumps(body).encode('utf-8')
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method='POST',
+        headers={
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrf,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=15) as resp:
+            raw = resp.read(MAX_RPC_BYTES + 1)
+            if len(raw) > MAX_RPC_BYTES:
+                raise RuntimeError(f'ConversationService/{method} response exceeded size limit')
+            text = raw.decode('utf-8', errors='replace')
+            return json.loads(text) if text.strip() else {}
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f'ConversationService/{method} failed with HTTP {err.code}') from None
+    except urllib.error.URLError as err:
+        raise RuntimeError(f'ConversationService/{method} unreachable: {err.reason}') from None
+
+
+def _conv_title(conv: dict):
+    if not isinstance(conv, dict):
+        return ''
+    ann = conv.get('annotations') or {}
+    st = conv.get('state') or {}
+    title = _clean_text(ann.get('title') or '', MAX_ASSIGNEE_TITLE_LEN)
+    if title:
+        return title
+    summary = _clean_text(st.get('summary') or '', MAX_ASSIGNEE_TITLE_LEN)
+    if summary:
+        return summary
+    cid = _normalize_conv_id(conv.get('id'))
+    return cid[:8] if cid else ''
+
+
+def _try_resolve_conv_title(conv_id: str):
+    if not conv_id:
+        return ''
+    try:
+        conv = _call_conversation_service('GetConversation', {'conversationId': conv_id})
+        return _conv_title(conv)
+    except RuntimeError:
+        return ''
+
+
+def _send_agentapi_message(recipient_id: str, content: str, title: str = ''):
+    cid = _normalize_conv_id(recipient_id)
+    if not cid:
+        raise RuntimeError('Invalid conversation ID')
+    base_url, csrf = _ls_endpoint()
+    ls_host_port = base_url.removeprefix('http://')
+    exe = (os.environ.get('ANTIGRAVITY_AGENTAPI_EXE') or '').strip()
+    if exe:
+        cmd = [exe, 'agentapi', 'send-message']
+    else:
+        cmd = ['agentapi', 'send-message']
+    clean_title = _clean_text(title, 80) if title else ''
+    if clean_title:
+        cmd.append(f'--title={clean_title}')
+    cmd.extend(['--', cid, content])
+    child_env = {**os.environ, 'ANTIGRAVITY_LS_ADDRESS': ls_host_port, 'ANTIGRAVITY_CSRF_TOKEN': csrf}
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, shell=False, env=child_env)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or '').strip()[:200]
+        raise RuntimeError(f'agentapi send-message failed: {err or f"exit {proc.returncode}"}')
+    return proc.stdout.strip()
+
+
+def _build_dispatch_brief(item: dict, instruction: str = '', coordinator: dict = None):
+    lines = [
+        f"[黑板派发][{item['id']}] {item['title']}",
+        f"优先级：{item.get('priority', 'normal')}" + (f" | 分组：{item['group']}" if item.get('group') else ''),
+    ]
+    if item.get('note'):
+        lines.append(f"任务说明：{item['note']}")
+    if instruction:
+        lines.append(f"总控补充指令：{instruction}")
+    coord = coordinator or {}
+    if coord.get('conversationId'):
+        coord_label = coord.get('title') or coord['conversationId'][:8]
+        lines.append(f"总控对话：{coord_label} ({coord['conversationId']})")
+    lines.append('')
+    lines.append('执行完成后请直接运行下方命令回报共享黑板并通知总控：')
+    lines.append(f"python3 {DEFAULT_INSTALLED_CLI} report {item['id']} --status done --message \"<简短结果>\" --notify-coordinator")
+    lines.append('如遇卡点或待总控验收，可将 --status 改为 blocked 或 review。')
+    return '\n'.join(lines)
+
+
+# --- Subcommands ---
+
 def cmd_list(path: Path, args):
     doc = _read_doc(path)
     items = doc['items']
     if args.done:
         items = [x for x in items if x['done']]
-    elif not args.all:
+    elif not args.all and args.status != 'done':
         items = [x for x in items if not x['done']]
     if args.group:
         items = [x for x in items if x.get('group') == args.group.strip()]
+    if args.status:
+        items = [x for x in items if x.get('status') == args.status]
+    if args.assignee:
+        want = _normalize_conv_id(args.assignee)
+        if not want:
+            raise RuntimeError('Invalid conversation ID')
+        items = [x for x in items if x.get('assigneeConversationId') == want]
     if args.as_json:
         print(json.dumps({
             'file': str(path),
             'revision': doc['revision'],
+            'coordinator': doc['coordinator'],
             'activeCount': sum(1 for x in doc['items'] if not x['done']),
             'doneCount': sum(1 for x in doc['items'] if x['done']),
             'items': items,
@@ -321,12 +583,132 @@ def cmd_list(path: Path, args):
         return 0
     for item in items:
         mark = '✓' if item['done'] else '○'
+        st = f"[{STATUS_LABELS.get(item.get('status', 'todo'), item.get('status', 'todo'))}]" if item.get('status') not in (None, 'todo', 'done') else ''
         prio = '[高]' if item['priority'] == 'high' else ('[低]' if item['priority'] == 'low' else '')
         grp = f"#{item['group']}" if item.get('group') else ''
+        who = f"@{item['assigneeTitle'] or item['assigneeConversationId'][:8]}" if item.get('assigneeConversationId') else ''
         src = '[AI]' if item.get('source') == 'ai' else ''
-        meta = ' '.join(p for p in (prio, grp, src) if p)
+        meta = ' '.join(p for p in (st, prio, grp, who, src) if p)
         suffix = f'  ({meta})' if meta else ''
         print(f"{mark} {item['id']}  {item['title']}{suffix}")
+    return 0
+
+
+def cmd_board(path: Path, args):
+    doc = _read_doc(path)
+    items = doc['items'] if args.all else [x for x in doc['items'] if not x['done']]
+    counts = {s: sum(1 for x in doc['items'] if x.get('status', 'done' if x['done'] else 'todo') == s) for s in VALID_STATUSES}
+    if args.as_json:
+        print(json.dumps({
+            'file': str(path),
+            'revision': doc['revision'],
+            'updatedAt': doc['updatedAt'],
+            'coordinator': doc['coordinator'],
+            'statusCounts': counts,
+            'items': items,
+            'events': doc['events'][:20],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    coord = doc['coordinator']
+    coord_text = f"{coord['title'] or coord['conversationId'][:8]} ({coord['conversationId']})" if coord.get('conversationId') else '未设置'
+    print(f"=== Antigravity Pulse 共享黑板 ===")
+    print(f"总控对话：{coord_text}")
+    print(f"统计：待分配 {counts['todo']} · 进行中 {counts['in_progress']} · 待验收 {counts['review']} · 阻塞 {counts['blocked']} · 已完成 {counts['done']}")
+    if not items:
+        print('当前没有任务。')
+    else:
+        for item in items:
+            st = STATUS_LABELS.get(item.get('status', 'todo'), '待分配')
+            prio = '高优' if item['priority'] == 'high' else ('低优' if item['priority'] == 'low' else '普通')
+            who = f" -> {item['assigneeTitle'] or item['assigneeConversationId'][:8]} ({item['assigneeConversationId'][:8]})" if item.get('assigneeConversationId') else ' -> 未指派'
+            print(f"- [{item['id']}] [{st}/{prio}] {item['title']}{who}")
+            if item.get('reports'):
+                latest = item['reports'][0]
+                print(f"    最新汇报: {latest['message']}")
+    return 0
+
+
+def cmd_conversations(args):
+    data = _call_conversation_service('ListConversations', {
+        'pageSize': max(1, min(100, args.limit)),
+        'includeArchived': bool(args.include_archived),
+    })
+    raw_convs = data.get('conversations') or []
+    convs = []
+    search = (args.search or '').strip().lower()
+    for c in raw_convs:
+        cid = _normalize_conv_id(c.get('id'))
+        if not cid:
+            continue
+        title = _conv_title(c)
+        st = c.get('state') or {}
+        meta = c.get('metadata') or {}
+        ann = c.get('annotations') or {}
+        run_state = st.get('runState') or 'RUN_STATE_IDLE'
+        row = {
+            'id': cid,
+            'title': title,
+            'summary': _clean_text(st.get('summary') or '', 120),
+            'runState': run_state,
+            'running': run_state == 'RUN_STATE_RUNNING',
+            'projectId': meta.get('projectId') or '',
+            'pinned': bool(ann.get('pinned')),
+            'updateTime': st.get('updateTime') or '',
+        }
+        if search and search not in title.lower() and search not in row['summary'].lower() and search not in cid:
+            continue
+        convs.append(row)
+    if args.as_json:
+        print(json.dumps({'conversations': convs}, ensure_ascii=False, indent=2))
+        return 0
+    if not convs:
+        print('未找到匹配的对话。')
+        return 0
+    for c in convs:
+        dot = '●运行中' if c['running'] else '○空闲'
+        print(f"{dot}  {c['id']}  {c['title']}")
+    return 0
+
+
+def cmd_coordinator(path: Path, args):
+    action = args.coord_action or 'show'
+    if action == 'show':
+        doc = _read_doc(path)
+        coord = doc['coordinator']
+        if args.as_json:
+            print(json.dumps({'coordinator': coord}, ensure_ascii=False, indent=2))
+        elif coord.get('conversationId'):
+            print(f"总控对话：{coord['title'] or coord['conversationId'][:8]} ({coord['conversationId']})")
+        else:
+            print('尚未设置总控对话。')
+        return 0
+    if action == 'clear':
+        with _file_lock(path):
+            doc = _read_doc(path)
+            now_iso = _now_iso()
+            doc['coordinator'] = _empty_coordinator()
+            _push_event(doc, now_iso, type='coordinator', message='Cleared coordinator')
+            _bump_and_save(path, doc)
+        if args.as_json:
+            print(json.dumps({'coordinator': doc['coordinator']}, ensure_ascii=False))
+        else:
+            print('已清除总控对话设置。')
+        return 0
+    raw_id = os.environ.get('ANTIGRAVITY_CONVERSATION_ID', '') if args.current else (args.conversation_id or '')
+    cid = _normalize_conv_id(raw_id)
+    if not cid:
+        raise RuntimeError('Invalid conversation ID (pass a GUID or --current inside an Antigravity conversation)')
+    title = _clean_text(args.title or '', MAX_ASSIGNEE_TITLE_LEN) or _try_resolve_conv_title(cid)
+    with _file_lock(path):
+        doc = _read_doc(path)
+        now_iso = _now_iso()
+        doc['coordinator'] = {'conversationId': cid, 'title': title, 'updatedAt': now_iso}
+        _push_event(doc, now_iso, type='coordinator', toConversationId=cid, toTitle=title, message=f"Set coordinator: {title or cid[:8]}")
+        _bump_and_save(path, doc)
+    if args.as_json:
+        print(json.dumps({'coordinator': doc['coordinator']}, ensure_ascii=False))
+    else:
+        print(f"已将总控对话设为：{title or cid[:8]} ({cid})")
     return 0
 
 
@@ -336,7 +718,15 @@ def cmd_add(path: Path, args):
         raise RuntimeError('Todo title is required')
     group = _clean_text(args.group or '', MAX_GROUP_LEN)
     note = _clean_text(args.note or '', MAX_NOTE_LEN)
-    conv_id = _normalize_conv_id(args.conversation_id)
+    conv_id = _normalize_conv_id(args.conversation_id) or _normalize_conv_id(os.environ.get('ANTIGRAVITY_CONVERSATION_ID', ''))
+    assignee_id = _normalize_conv_id(args.assignee) if args.assignee else None
+    if args.assignee and not assignee_id:
+        raise RuntimeError('Invalid conversation ID')
+    assignee_title = _clean_text(args.assignee_title or '', MAX_ASSIGNEE_TITLE_LEN) if assignee_id else ''
+    if assignee_id and not assignee_title:
+        assignee_title = _try_resolve_conv_title(assignee_id)
+    status = args.status if args.status in VALID_STATUSES else 'todo'
+    done = status == 'done'
     with _file_lock(path):
         doc = _read_doc(path)
         now_iso = _now_iso()
@@ -348,6 +738,15 @@ def cmd_add(path: Path, args):
                 existing['group'] = group
             if note:
                 existing['note'] = note
+            if assignee_id:
+                same_assignee = existing.get('assigneeConversationId') == assignee_id
+                existing['assigneeConversationId'] = assignee_id
+                if assignee_title or not same_assignee:
+                    existing['assigneeTitle'] = assignee_title
+            if args.status in VALID_STATUSES:
+                existing['status'] = status
+                existing['done'] = done
+                existing['completedAt'] = now_iso if done else None
             existing['updatedAt'] = now_iso
             item = existing
             action = 'updated'
@@ -357,23 +756,261 @@ def cmd_add(path: Path, args):
             item = {
                 'id': uuid.uuid4().hex[:8],
                 'title': title,
-                'done': False,
+                'done': done,
+                'status': status,
                 'priority': args.priority or 'normal',
                 'group': group,
                 'note': note,
                 'source': args.source,
                 'conversationId': conv_id,
+                'assigneeConversationId': assignee_id,
+                'assigneeTitle': assignee_title,
+                'dispatchedAt': None,
+                'dispatchCount': 0,
+                'reports': [],
                 'createdAt': now_iso,
                 'updatedAt': now_iso,
-                'completedAt': None,
+                'completedAt': now_iso if done else None,
             }
             doc['items'].insert(0, item)
+            if assignee_id:
+                _push_event(doc, now_iso, type='assign', todoId=item['id'], todoTitle=title, fromConversationId=conv_id, toConversationId=assignee_id, toTitle=assignee_title, status=status, message=f"Assigned to {assignee_title or assignee_id[:8]}")
             action = 'added'
         _bump_and_save(path, doc)
     if args.as_json:
         print(json.dumps({'action': action, 'item': item}, ensure_ascii=False))
     else:
         print(f"{'已更新' if action == 'updated' else '已添加'} [{item['id']}] {item['title']}")
+    return 0
+
+
+def cmd_assign(path: Path, args):
+    if args.clear:
+        assignee_id = None
+        assignee_title = ''
+    else:
+        assignee_id = _normalize_conv_id(args.to)
+        if not assignee_id:
+            raise RuntimeError('Invalid conversation ID (pass --to <GUID> or --clear)')
+        assignee_title = _clean_text(args.title or '', MAX_ASSIGNEE_TITLE_LEN) or _try_resolve_conv_title(assignee_id)
+    from_conv = _normalize_conv_id(os.environ.get('ANTIGRAVITY_CONVERSATION_ID', ''))
+    with _file_lock(path):
+        doc = _read_doc(path)
+        item = _find_by_id_or_prefix(doc['items'], args.id)
+        now_iso = _now_iso()
+        item['assigneeConversationId'] = assignee_id
+        item['assigneeTitle'] = assignee_title
+        if args.status in VALID_STATUSES:
+            item['status'] = args.status
+            item['done'] = args.status == 'done'
+            item['completedAt'] = now_iso if item['done'] else None
+        item['updatedAt'] = now_iso
+        _push_event(doc, now_iso, type='assign', todoId=item['id'], todoTitle=item['title'], fromConversationId=from_conv, toConversationId=assignee_id, toTitle=assignee_title, status=item['status'], message=f"Assigned to {assignee_title or assignee_id[:8]}" if assignee_id else 'Unassigned')
+        _bump_and_save(path, doc)
+    if args.as_json:
+        print(json.dumps({'item': item}, ensure_ascii=False))
+    else:
+        target = f"{assignee_title or assignee_id[:8]} ({assignee_id})" if assignee_id else '未指派'
+        print(f"已指派 [{item['id']}] {item['title']} -> {target}")
+    return 0
+
+
+def cmd_dispatch(path: Path, args):
+    if not args.to and not args.new_title:
+        raise RuntimeError('Specify either --to <conversation_id> or --new-title "<title>"')
+    if args.to and args.new_title:
+        raise RuntimeError('Pass only one of --to or --new-title')
+    if not args.id and not args.title:
+        raise RuntimeError('Pass an existing todo <id> or --title "<title>" to create and dispatch')
+
+    # Validate all target/model/endpoint arguments BEFORE creating any todo on disk.
+    target_id = None
+    new_title = ''
+    model = (args.model or 'flash').strip()
+    if args.to:
+        target_id = _normalize_conv_id(args.to)
+        if not target_id:
+            raise RuntimeError('Invalid conversation ID')
+    else:
+        new_title = _clean_text(args.new_title, MAX_ASSIGNEE_TITLE_LEN)
+        if not new_title:
+            raise RuntimeError('New conversation title is required')
+        if not SAFE_MODEL_RE.match(model):
+            raise RuntimeError('Invalid model name')
+    if not args.dry_run:
+        _ls_endpoint()
+
+    from_conv = _normalize_conv_id(os.environ.get('ANTIGRAVITY_CONVERSATION_ID', ''))
+    instruction = _clean_text(args.instruction or '', 1000)
+
+    # Phase 1: load or create the todo item first so we have a stable ID for the brief.
+    with _file_lock(path):
+        doc = _read_doc(path)
+        coordinator = doc['coordinator']
+        if args.id:
+            item = dict(_find_by_id_or_prefix(doc['items'], args.id))
+        else:
+            title = _clean_text(args.title or '', MAX_TITLE_LEN)
+            if not title:
+                raise RuntimeError('Todo title is required')
+            if len(doc['items']) >= MAX_ITEMS:
+                raise RuntimeError('Todo list is full (200 items max)')
+            now_iso = _now_iso()
+            item = {
+                'id': uuid.uuid4().hex[:8],
+                'title': title,
+                'done': False,
+                'status': 'todo',
+                'priority': args.priority or 'normal',
+                'group': _clean_text(args.group or '', MAX_GROUP_LEN),
+                'note': _clean_text(args.note or '', MAX_NOTE_LEN),
+                'source': 'ai',
+                'conversationId': from_conv,
+                'assigneeConversationId': None,
+                'assigneeTitle': '',
+                'dispatchedAt': None,
+                'dispatchCount': 0,
+                'reports': [],
+                'createdAt': now_iso,
+                'updatedAt': now_iso,
+                'completedAt': None,
+            }
+            if not args.dry_run:
+                doc['items'].insert(0, item)
+                _bump_and_save(path, doc)
+
+    brief = _build_dispatch_brief(item, instruction=instruction, coordinator=coordinator)
+
+    if args.dry_run:
+        out = {'dryRun': True, 'todoId': item['id'], 'brief': brief}
+        print(json.dumps(out, ensure_ascii=False, indent=2) if args.as_json else brief)
+        return 0
+
+    if args.to:
+        target_title = _clean_text(args.assignee_title or '', MAX_ASSIGNEE_TITLE_LEN) or _try_resolve_conv_title(target_id)
+        _send_agentapi_message(target_id, brief, title=f"[黑板任务] {item['title']}")
+    else:
+        req_body = {
+            'title': new_title,
+            'model': model,
+            'tags': ['pulse-board'],
+            'prompt': [{'text': brief}],
+        }
+        project_id = (args.project_id or os.environ.get('ANTIGRAVITY_PROJECT_ID') or '').strip()
+        if project_id and project_id != 'outside-of-project':
+            req_body['projectId'] = project_id
+        created = _call_conversation_service('CreateConversation', req_body)
+        conv = created.get('conversation') if isinstance(created, dict) else None
+        target_id = _normalize_conv_id((conv or {}).get('id'))
+        if not target_id:
+            raise RuntimeError('CreateConversation did not return a valid conversation ID')
+        target_title = new_title
+
+    with _file_lock(path):
+        doc = _read_doc(path)
+        live_item = _find_by_id_or_prefix(doc['items'], item['id'])
+        now_iso = _now_iso()
+        same_assignee = live_item.get('assigneeConversationId') == target_id
+        live_item['assigneeConversationId'] = target_id
+        if target_title or not same_assignee:
+            live_item['assigneeTitle'] = target_title
+        live_item['status'] = 'in_progress'
+        live_item['done'] = False
+        live_item['completedAt'] = None
+        live_item['dispatchedAt'] = now_iso
+        live_item['dispatchCount'] = int(live_item.get('dispatchCount') or 0) + 1
+        live_item['updatedAt'] = now_iso
+        _push_event(
+            doc,
+            now_iso,
+            type='dispatch',
+            todoId=live_item['id'],
+            todoTitle=live_item['title'],
+            fromConversationId=from_conv or doc['coordinator'].get('conversationId'),
+            toConversationId=target_id,
+            toTitle=live_item['assigneeTitle'],
+            status='in_progress',
+            message=instruction or f"Dispatched to {live_item['assigneeTitle'] or target_id[:8]}",
+        )
+        _bump_and_save(path, doc)
+
+    result = {
+        'dispatched': True,
+        'todoId': live_item['id'],
+        'conversationId': target_id,
+        'conversationTitle': target_title,
+        'item': live_item,
+    }
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"已派发 [{live_item['id']}] {live_item['title']} -> {target_title or target_id[:8]} ({target_id})")
+    return 0
+
+
+def cmd_report(path: Path, args):
+    message = _clean_text(args.message or '', MAX_REPORT_MSG_LEN)
+    if not message:
+        raise RuntimeError('Report message is required')
+    next_status = args.status if args.status in VALID_STATUSES else None
+    from_conv = _normalize_conv_id(args.conversation_id) or _normalize_conv_id(os.environ.get('ANTIGRAVITY_CONVERSATION_ID', ''))
+    author = _clean_text(args.author or '', MAX_AUTHOR_LEN) or (_try_resolve_conv_title(from_conv) if from_conv else '')
+
+    with _file_lock(path):
+        doc = _read_doc(path)
+        item = _find_by_id_or_prefix(doc['items'], args.id)
+        now_iso = _now_iso()
+        if next_status:
+            item['status'] = next_status
+            item['done'] = next_status == 'done'
+            item['completedAt'] = (item.get('completedAt') or now_iso) if item['done'] else None
+        reports = item.setdefault('reports', [])
+        reports.insert(0, {
+            'id': uuid.uuid4().hex[:8],
+            'at': now_iso,
+            'status': next_status or item['status'],
+            'conversationId': from_conv,
+            'author': author,
+            'message': message,
+        })
+        del reports[MAX_REPORTS_PER_ITEM:]
+        item['updatedAt'] = now_iso
+        _push_event(
+            doc,
+            now_iso,
+            type='report',
+            todoId=item['id'],
+            todoTitle=item['title'],
+            fromConversationId=from_conv,
+            toConversationId=item.get('assigneeConversationId'),
+            toTitle=author or item.get('assigneeTitle', ''),
+            status=item['status'],
+            message=message,
+        )
+        coordinator = doc['coordinator']
+        _bump_and_save(path, doc)
+
+    notified = False
+    notify_error = None
+    if args.notify_coordinator and coordinator.get('conversationId') and coordinator['conversationId'] != from_conv:
+        st_label = STATUS_LABELS.get(item['status'], item['status'])
+        who = author or (from_conv[:8] if from_conv else '执行对话')
+        notice = f"[黑板回报][{item['id']}] {item['title']}\n状态：{st_label}\n来源：{who}\n汇报：{message}"
+        try:
+            _send_agentapi_message(coordinator['conversationId'], notice, title=f"[黑板回报] {item['title']}")
+            notified = True
+        except RuntimeError as err:
+            notify_error = str(err)
+
+    result = {'item': item, 'notified': notified}
+    if notify_error:
+        result['notifyError'] = notify_error
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        st_label = STATUS_LABELS.get(item['status'], item['status'])
+        extra = '（已通知总控对话）' if notified else (f'（总控通知失败：{notify_error}）' if notify_error else '')
+        print(f"已回报 [{item['id']}] {item['title']} -> {st_label}：{message}{extra}")
     return 0
 
 
@@ -392,7 +1029,7 @@ def cmd_sync(path: Path, args):
         raise RuntimeError('Sync payload must be a JSON array or {"items": [...]}')
     if not entries or len(entries) > MAX_SYNC_BATCH:
         raise RuntimeError(f'Sync batch must contain 1..{MAX_SYNC_BATCH} items')
-    default_conv = _normalize_conv_id(args.conversation_id)
+    default_conv = _normalize_conv_id(args.conversation_id) or _normalize_conv_id(os.environ.get('ANTIGRAVITY_CONVERSATION_ID', ''))
     added, updated, completed = [], [], []
     with _file_lock(path):
         doc = _read_doc(path)
@@ -405,7 +1042,8 @@ def cmd_sync(path: Path, args):
             if not title:
                 continue
             key = _norm_title(title)
-            want_done = raw.get('done') is True
+            raw_status = raw.get('status') if raw.get('status') in VALID_STATUSES else None
+            want_done = (raw_status == 'done') if raw_status is not None else (raw.get('done') is True)
             existing = next((x for x in doc['items'] if _norm_title(x['title']) == key and not x['done']), None)
             if existing is None and want_done:
                 existing = next((x for x in doc['items'] if _norm_title(x['title']) == key), None)
@@ -422,8 +1060,20 @@ def cmd_sync(path: Path, args):
                 if n and existing['note'] != n:
                     existing['note'] = n
                     item_changed = True
-                if want_done and not existing['done']:
+                aid = _normalize_conv_id(raw.get('assigneeConversationId'))
+                if aid and existing.get('assigneeConversationId') != aid:
+                    existing['assigneeConversationId'] = aid
+                    existing['assigneeTitle'] = _clean_text(raw.get('assigneeTitle', ''), MAX_ASSIGNEE_TITLE_LEN)
+                    item_changed = True
+                if raw_status and existing.get('status') != raw_status:
+                    existing['status'] = raw_status
+                    existing['done'] = raw_status == 'done'
+                    existing['completedAt'] = (existing.get('completedAt') or now_iso) if existing['done'] else None
+                    item_changed = True
+                    (completed if existing['done'] else updated).append(existing['id'])
+                elif want_done and not existing['done']:
                     existing['done'] = True
+                    existing['status'] = 'done'
                     existing['completedAt'] = now_iso
                     item_changed = True
                     completed.append(existing['id'])
@@ -435,15 +1085,24 @@ def cmd_sync(path: Path, args):
             else:
                 if len(doc['items']) >= MAX_ITEMS:
                     raise RuntimeError('Todo list is full (200 items max)')
+                status = 'done' if want_done else (raw_status or 'todo')
+                aid = _normalize_conv_id(raw.get('assigneeConversationId'))
+                at = _clean_text(raw.get('assigneeTitle', ''), MAX_ASSIGNEE_TITLE_LEN) if aid else ''
                 new_item = {
                     'id': uuid.uuid4().hex[:8],
                     'title': title,
                     'done': want_done,
+                    'status': status,
                     'priority': raw.get('priority') if raw.get('priority') in VALID_PRIORITIES else 'normal',
                     'group': _clean_text(raw.get('group', ''), MAX_GROUP_LEN),
                     'note': _clean_text(raw.get('note', ''), MAX_NOTE_LEN),
                     'source': raw.get('source') if raw.get('source') in VALID_SOURCES else args.source,
                     'conversationId': _normalize_conv_id(raw.get('conversationId')) or default_conv,
+                    'assigneeConversationId': aid,
+                    'assigneeTitle': at,
+                    'dispatchedAt': None,
+                    'dispatchCount': 0,
+                    'reports': [],
                     'createdAt': now_iso,
                     'updatedAt': now_iso,
                     'completedAt': now_iso if want_done else None,
@@ -468,6 +1127,7 @@ def cmd_set_done(path: Path, args, done: bool):
         now_iso = _now_iso()
         if item['done'] != done:
             item['done'] = done
+            item['status'] = 'done' if done else ('in_progress' if item.get('dispatchedAt') else 'todo')
             item['updatedAt'] = now_iso
             item['completedAt'] = now_iso if done else None
             _bump_and_save(path, doc)
@@ -507,7 +1167,7 @@ def cmd_clear_done(path: Path, args):
 
 
 def build_parser(prog='todo-cli.py'):
-    parser = argparse.ArgumentParser(prog=prog, description='Antigravity Pulse global todo organizer CLI')
+    parser = argparse.ArgumentParser(prog=prog, description='Antigravity Pulse shared blackboard & todo CLI')
     parser.add_argument('--file', type=Path, help='Override path to todos.json')
     sub = parser.add_subparsers(dest='todo_action', required=True)
 
@@ -515,17 +1175,71 @@ def build_parser(prog='todo-cli.py'):
     p_list.add_argument('--all', action='store_true', help='Include completed todos')
     p_list.add_argument('--done', action='store_true', help='Show only completed todos')
     p_list.add_argument('--group', help='Filter by group name')
+    p_list.add_argument('--status', choices=VALID_STATUSES, help='Filter by blackboard status')
+    p_list.add_argument('--assignee', help='Filter by assigned conversation GUID')
     p_list.add_argument('--json', dest='as_json', action='store_true')
+
+    p_board = sub.add_parser('board', help='Show shared blackboard overview (coordinator, statuses, items, events)')
+    p_board.add_argument('--all', action='store_true', help='Include completed items')
+    p_board.add_argument('--json', dest='as_json', action='store_true')
+
+    p_convs = sub.add_parser('conversations', help='List live Antigravity conversations available for dispatch')
+    p_convs.add_argument('--limit', type=int, default=40)
+    p_convs.add_argument('--search', default='')
+    p_convs.add_argument('--include-archived', action='store_true')
+    p_convs.add_argument('--json', dest='as_json', action='store_true')
+
+    p_coord = sub.add_parser('coordinator', help='Show, set, or clear the coordinator conversation')
+    p_coord.add_argument('coord_action', nargs='?', choices=('show', 'set', 'clear'), default='show')
+    p_coord.add_argument('conversation_id', nargs='?', default='')
+    p_coord.add_argument('--current', action='store_true', help='Use ANTIGRAVITY_CONVERSATION_ID as coordinator')
+    p_coord.add_argument('--title', default='')
+    p_coord.add_argument('--json', dest='as_json', action='store_true')
 
     p_add = sub.add_parser('add', help='Add a todo item')
     p_add.add_argument('title', help='Todo title')
     p_add.add_argument('--group', default='', help='Optional category/project group')
     p_add.add_argument('--priority', choices=VALID_PRIORITIES, default=None)
+    p_add.add_argument('--status', choices=VALID_STATUSES, default=None)
     p_add.add_argument('--note', default='', help='Optional short note')
     p_add.add_argument('--source', choices=VALID_SOURCES, default='manual')
     p_add.add_argument('--conversation-id', default='', help='Optional source conversation GUID')
+    p_add.add_argument('--assignee', default='', help='Optional assigned conversation GUID')
+    p_add.add_argument('--assignee-title', default='', help='Optional assigned conversation title')
     p_add.add_argument('--no-dedupe', dest='dedupe', action='store_false', default=True)
     p_add.add_argument('--json', dest='as_json', action='store_true')
+
+    p_assign = sub.add_parser('assign', help='Assign a todo to a specific conversation on the blackboard')
+    p_assign.add_argument('id', help='Todo ID or unique prefix')
+    p_assign.add_argument('--to', default='', help='Target conversation GUID')
+    p_assign.add_argument('--title', default='', help='Optional target conversation title')
+    p_assign.add_argument('--clear', action='store_true', help='Clear assignment')
+    p_assign.add_argument('--status', choices=VALID_STATUSES, default=None)
+    p_assign.add_argument('--json', dest='as_json', action='store_true')
+
+    p_dispatch = sub.add_parser('dispatch', help='Dispatch a todo to an existing or newly created conversation')
+    p_dispatch.add_argument('id', nargs='?', default='', help='Existing todo ID (omit when using --title)')
+    p_dispatch.add_argument('--title', default='', help='Create a new todo and dispatch immediately')
+    p_dispatch.add_argument('--group', default='')
+    p_dispatch.add_argument('--priority', choices=VALID_PRIORITIES, default='normal')
+    p_dispatch.add_argument('--note', default='')
+    p_dispatch.add_argument('--to', default='', help='Existing target conversation GUID')
+    p_dispatch.add_argument('--assignee-title', default='')
+    p_dispatch.add_argument('--new-title', default='', help='Create a new dedicated conversation with this title')
+    p_dispatch.add_argument('--model', default='flash', help='Model tier/ID when creating a new conversation')
+    p_dispatch.add_argument('--project-id', default='', help='Optional projectId for new conversation')
+    p_dispatch.add_argument('--instruction', default='', help='Extra instruction appended to the dispatch brief')
+    p_dispatch.add_argument('--dry-run', action='store_true', help='Print the dispatch brief without sending')
+    p_dispatch.add_argument('--json', dest='as_json', action='store_true')
+
+    p_report = sub.add_parser('report', help='Post a progress/completion report to the shared blackboard')
+    p_report.add_argument('id', help='Todo ID or unique prefix')
+    p_report.add_argument('--status', choices=VALID_STATUSES, default=None)
+    p_report.add_argument('--message', required=True, help='Short progress or completion summary')
+    p_report.add_argument('--author', default='', help='Optional sender/conversation label')
+    p_report.add_argument('--conversation-id', default='', help='Optional reporter conversation GUID')
+    p_report.add_argument('--notify-coordinator', action='store_true', help='Send a completion/progress ping back to the coordinator conversation')
+    p_report.add_argument('--json', dest='as_json', action='store_true')
 
     p_sync = sub.add_parser('sync', help='Batch upsert todos from JSON (dedupes active items by title)')
     p_sync.add_argument('--json', dest='json_str', help='JSON array string')
@@ -550,8 +1264,20 @@ def main(argv=None, prog='todo-cli.py'):
     try:
         if args.todo_action == 'list':
             return cmd_list(path, args)
+        if args.todo_action == 'board':
+            return cmd_board(path, args)
+        if args.todo_action == 'conversations':
+            return cmd_conversations(args)
+        if args.todo_action == 'coordinator':
+            return cmd_coordinator(path, args)
         if args.todo_action == 'add':
             return cmd_add(path, args)
+        if args.todo_action == 'assign':
+            return cmd_assign(path, args)
+        if args.todo_action == 'dispatch':
+            return cmd_dispatch(path, args)
+        if args.todo_action == 'report':
+            return cmd_report(path, args)
         if args.todo_action == 'sync':
             return cmd_sync(path, args)
         if args.todo_action == 'done':

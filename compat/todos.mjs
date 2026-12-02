@@ -1,4 +1,4 @@
-// Global persisted todo store shared across Antigravity windows, UI popup, and AI CLI.
+// Global persisted shared blackboard & todo store across Antigravity windows, side pane, and AI CLI.
 import { readFile, mkdir, open, rename, rm, stat, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -9,6 +9,11 @@ const MAX_ITEMS = 200;
 const MAX_TITLE_LEN = 140;
 const MAX_GROUP_LEN = 24;
 const MAX_NOTE_LEN = 240;
+const MAX_ASSIGNEE_TITLE_LEN = 80;
+const MAX_REPORT_MSG_LEN = 300;
+const MAX_AUTHOR_LEN = 48;
+const MAX_REPORTS_PER_ITEM = 15;
+const MAX_EVENTS = 80;
 const MAX_SYNC_BATCH = 50;
 const LOCK_TIMEOUT_MS = 5000;
 const STALE_LOCK_MS = 15000;
@@ -23,6 +28,9 @@ const SAFE_ERROR_MESSAGES = new Set([
   'Todo item not found',
   'Invalid todo priority update',
   'Invalid priority',
+  'Invalid todo status',
+  'Invalid conversation ID',
+  'Report message is required',
   'Invalid sync batch',
   'Todos could not be read',
   'Todos file is corrupted',
@@ -36,9 +44,12 @@ export function safeTodoErrorMessage(err) {
   const msg = typeof err?.message === 'string' ? err.message : '';
   return SAFE_ERROR_MESSAGES.has(msg) ? msg : 'Todos could not be updated';
 }
+
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_PRIORITIES = new Set(['high', 'normal', 'low']);
 const VALID_SOURCES = new Set(['manual', 'ai']);
+export const VALID_TODO_STATUSES = new Set(['todo', 'in_progress', 'review', 'blocked', 'done']);
+const VALID_EVENT_TYPES = new Set(['dispatch', 'report', 'assign', 'status', 'coordinator', 'note']);
 const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 
 export const VALID_TODO_ACTIONS = new Set([
@@ -49,6 +60,11 @@ export const VALID_TODO_ACTIONS = new Set([
   'delete',
   'clearCompleted',
   'setPriority',
+  'setStatus',
+  'assign',
+  'recordDispatch',
+  'report',
+  'setCoordinator',
   'sync',
 ]);
 
@@ -80,6 +96,10 @@ function normalizeSource(raw, fallback = 'manual') {
   return typeof raw === 'string' && VALID_SOURCES.has(raw) ? raw : fallback;
 }
 
+function normalizeStatus(raw, fallback = 'todo') {
+  return typeof raw === 'string' && VALID_TODO_STATUSES.has(raw) ? raw : fallback;
+}
+
 function normalizeConversationId(raw) {
   return typeof raw === 'string' && GUID_RE.test(raw.trim()) ? raw.trim().toLowerCase() : null;
 }
@@ -89,6 +109,58 @@ function normalizeIso(raw, fallback) {
   return fallback;
 }
 
+function sanitizeCoordinator(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { conversationId: null, title: '', updatedAt: null };
+  }
+  const conversationId = normalizeConversationId(raw.conversationId);
+  if (!conversationId) return { conversationId: null, title: '', updatedAt: null };
+  return {
+    conversationId,
+    title: cleanText(raw.title, MAX_ASSIGNEE_TITLE_LEN),
+    updatedAt: normalizeIso(raw.updatedAt, null),
+  };
+}
+
+function sanitizeReport(raw, nowIso) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const message = cleanText(raw.message, MAX_REPORT_MSG_LEN);
+  if (!message) return null;
+  const id = typeof raw.id === 'string' && /^[a-z0-9_-]{4,64}$/i.test(raw.id.trim())
+    ? raw.id.trim()
+    : randomUUID().slice(0, 8);
+  const status = typeof raw.status === 'string' && VALID_TODO_STATUSES.has(raw.status) ? raw.status : null;
+  return {
+    id,
+    at: normalizeIso(raw.at, nowIso),
+    status,
+    conversationId: normalizeConversationId(raw.conversationId),
+    author: cleanText(raw.author, MAX_AUTHOR_LEN),
+    message,
+  };
+}
+
+function sanitizeEvent(raw, nowIso) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const type = typeof raw.type === 'string' && VALID_EVENT_TYPES.has(raw.type) ? raw.type : 'note';
+  const id = typeof raw.id === 'string' && /^[a-z0-9_-]{4,64}$/i.test(raw.id.trim())
+    ? raw.id.trim()
+    : randomUUID().slice(0, 8);
+  const status = typeof raw.status === 'string' && VALID_TODO_STATUSES.has(raw.status) ? raw.status : null;
+  return {
+    id,
+    type,
+    todoId: typeof raw.todoId === 'string' && /^[a-z0-9_-]{4,64}$/i.test(raw.todoId.trim()) ? raw.todoId.trim() : null,
+    todoTitle: cleanText(raw.todoTitle, MAX_TITLE_LEN),
+    fromConversationId: normalizeConversationId(raw.fromConversationId),
+    toConversationId: normalizeConversationId(raw.toConversationId),
+    toTitle: cleanText(raw.toTitle, MAX_ASSIGNEE_TITLE_LEN),
+    status,
+    message: cleanText(raw.message, MAX_REPORT_MSG_LEN),
+    at: normalizeIso(raw.at, nowIso),
+  };
+}
+
 function sanitizeStoredItem(raw, nowIso) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const title = cleanText(raw.title, MAX_TITLE_LEN);
@@ -96,19 +168,39 @@ function sanitizeStoredItem(raw, nowIso) {
   const id = typeof raw.id === 'string' && /^[a-z0-9_-]{4,64}$/i.test(raw.id.trim())
     ? raw.id.trim()
     : randomUUID().slice(0, 8);
-  const done = raw.done === true;
+  const rawStatus = typeof raw.status === 'string' && VALID_TODO_STATUSES.has(raw.status) ? raw.status : null;
+  const done = rawStatus ? rawStatus === 'done' : raw.done === true;
+  const status = done ? 'done' : (rawStatus || 'todo');
   const createdAt = normalizeIso(raw.createdAt, nowIso);
   const updatedAt = normalizeIso(raw.updatedAt, createdAt);
   const completedAt = done ? normalizeIso(raw.completedAt, updatedAt) : null;
+  const assigneeConversationId = normalizeConversationId(raw.assigneeConversationId);
+  const assigneeTitle = assigneeConversationId ? cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
+  const dispatchedAt = normalizeIso(raw.dispatchedAt, null);
+  const dispatchCount = Number.isSafeInteger(raw.dispatchCount) && raw.dispatchCount >= 0 ? raw.dispatchCount : 0;
+  const reports = [];
+  if (Array.isArray(raw.reports)) {
+    for (const entry of raw.reports) {
+      const clean = sanitizeReport(entry, updatedAt);
+      if (clean) reports.push(clean);
+      if (reports.length >= MAX_REPORTS_PER_ITEM) break;
+    }
+  }
   return {
     id,
     title,
     done,
+    status,
     priority: normalizePriority(raw.priority),
     group: cleanText(raw.group, MAX_GROUP_LEN),
     note: cleanText(raw.note, MAX_NOTE_LEN),
     source: normalizeSource(raw.source),
     conversationId: normalizeConversationId(raw.conversationId),
+    assigneeConversationId,
+    assigneeTitle,
+    dispatchedAt,
+    dispatchCount,
+    reports,
     createdAt,
     updatedAt,
     completedAt,
@@ -130,15 +222,30 @@ function sortItems(items) {
   });
 }
 
+function pushEvent(doc, nowIso, event) {
+  if (!Array.isArray(doc.events)) doc.events = [];
+  const clean = sanitizeEvent({ id: randomUUID().slice(0, 8), at: nowIso, ...event }, nowIso);
+  if (!clean) return;
+  doc.events.unshift(clean);
+  if (doc.events.length > MAX_EVENTS) doc.events.length = MAX_EVENTS;
+}
+
 function buildView(doc) {
   const items = sortItems(doc.items || []);
   let activeCount = 0;
   let doneCount = 0;
   let aiCount = 0;
+  let assignedCount = 0;
+  const statusCounts = { todo: 0, in_progress: 0, review: 0, blocked: 0, done: 0 };
   const groupCounts = new Map();
   for (const item of items) {
+    const st = item.done ? 'done' : normalizeStatus(item.status, 'todo');
+    statusCounts[st] = (statusCounts[st] || 0) + 1;
     if (item.done) doneCount++;
-    else activeCount++;
+    else {
+      activeCount++;
+      if (item.assigneeConversationId) assignedCount++;
+    }
     if (item.source === 'ai') aiCount++;
     if (item.group) {
       groupCounts.set(item.group, (groupCounts.get(item.group) || 0) + (item.done ? 0 : 1));
@@ -151,10 +258,14 @@ function buildView(doc) {
     schema: SCHEMA_VERSION,
     revision: doc.revision,
     updatedAt: doc.updatedAt,
+    coordinator: sanitizeCoordinator(doc.coordinator),
     items,
+    events: Array.isArray(doc.events) ? doc.events.slice(0, MAX_EVENTS) : [],
     activeCount,
     doneCount,
     aiCount,
+    assignedCount,
+    statusCounts,
     groups,
   };
 }
@@ -176,7 +287,14 @@ export class TodoStore {
   }
 
   _emptyDoc() {
-    return { schema: SCHEMA_VERSION, revision: 0, updatedAt: null, items: [] };
+    return {
+      schema: SCHEMA_VERSION,
+      revision: 0,
+      updatedAt: null,
+      coordinator: { conversationId: null, title: '', updatedAt: null },
+      items: [],
+      events: [],
+    };
   }
 
   async _readDiskFresh() {
@@ -207,11 +325,21 @@ export class TodoStore {
       items.push(clean);
       if (items.length >= MAX_ITEMS) break;
     }
+    const events = [];
+    if (Array.isArray(parsed.events)) {
+      for (const ev of parsed.events) {
+        const clean = sanitizeEvent(ev, nowIso);
+        if (clean) events.push(clean);
+        if (events.length >= MAX_EVENTS) break;
+      }
+    }
     return {
       schema: SCHEMA_VERSION,
       revision: Number.isSafeInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      coordinator: sanitizeCoordinator(parsed.coordinator),
       items,
+      events,
     };
   }
 
@@ -403,6 +531,26 @@ export class TodoStore {
     }
     if (action === 'list') return this.get();
 
+    if (action === 'setCoordinator') {
+      const rawId = input.conversationId;
+      const clearing = rawId === null || rawId === '' || rawId === undefined;
+      const convId = clearing ? null : normalizeConversationId(rawId);
+      if (!clearing && !convId) throw new Error('Invalid conversation ID');
+      const title = convId ? cleanText(input.title, MAX_ASSIGNEE_TITLE_LEN) : '';
+      return this._mutate((doc, nowIso) => {
+        const cur = sanitizeCoordinator(doc.coordinator);
+        if (cur.conversationId === convId && cur.title === title) return false;
+        doc.coordinator = { conversationId: convId, title, updatedAt: convId ? nowIso : null };
+        pushEvent(doc, nowIso, {
+          type: 'coordinator',
+          toConversationId: convId,
+          toTitle: title,
+          message: convId ? `Set coordinator: ${title || convId.slice(0, 8)}` : 'Cleared coordinator',
+        });
+        return true;
+      });
+    }
+
     if (action === 'add') {
       const title = cleanText(input.title, MAX_TITLE_LEN);
       if (!title) throw new Error('Todo title is required');
@@ -411,22 +559,49 @@ export class TodoStore {
       const note = cleanText(input.note, MAX_NOTE_LEN);
       const source = normalizeSource(input.source);
       const conversationId = normalizeConversationId(input.conversationId);
+      const rawAssignee = input.assigneeConversationId;
+      const hasAssignee = rawAssignee !== null && rawAssignee !== undefined && rawAssignee !== '';
+      const assigneeConversationId = hasAssignee ? normalizeConversationId(rawAssignee) : null;
+      if (hasAssignee && !assigneeConversationId) throw new Error('Invalid conversation ID');
+      const assigneeTitle = assigneeConversationId ? cleanText(input.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
+      const status = Object.hasOwn(input, 'status')
+        ? (VALID_TODO_STATUSES.has(input.status) ? input.status : (() => { throw new Error('Invalid todo status'); })())
+        : 'todo';
+      const done = status === 'done';
       return this._mutate((doc, nowIso) => {
         if (doc.items.length >= MAX_ITEMS) throw new Error('Todo list is full');
         const id = randomUUID().slice(0, 8);
         doc.items.unshift({
           id,
           title,
-          done: false,
+          done,
+          status,
           priority,
           group,
           note,
           source,
           conversationId,
+          assigneeConversationId,
+          assigneeTitle,
+          dispatchedAt: null,
+          dispatchCount: 0,
+          reports: [],
           createdAt: nowIso,
           updatedAt: nowIso,
-          completedAt: null,
+          completedAt: done ? nowIso : null,
         });
+        if (assigneeConversationId) {
+          pushEvent(doc, nowIso, {
+            type: 'assign',
+            todoId: id,
+            todoTitle: title,
+            fromConversationId: conversationId,
+            toConversationId: assigneeConversationId,
+            toTitle: assigneeTitle,
+            status,
+            message: `Assigned to ${assigneeTitle || assigneeConversationId.slice(0, 8)}`,
+          });
+        }
         return true;
       });
     }
@@ -440,8 +615,174 @@ export class TodoStore {
         const nextDone = typeof input.done === 'boolean' ? input.done : !item.done;
         if (item.done === nextDone) return false;
         item.done = nextDone;
+        item.status = nextDone ? 'done' : (item.dispatchedAt ? 'in_progress' : 'todo');
         item.updatedAt = nowIso;
         item.completedAt = nextDone ? nowIso : null;
+        return true;
+      });
+    }
+
+    if (action === 'setStatus') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      if (typeof input.status !== 'string' || !VALID_TODO_STATUSES.has(input.status)) {
+        throw new Error('Invalid todo status');
+      }
+      const nextStatus = input.status;
+      const message = cleanText(input.message, MAX_REPORT_MSG_LEN);
+      const fromConv = normalizeConversationId(input.conversationId);
+      const author = cleanText(input.author, MAX_AUTHOR_LEN);
+      return this._mutate((doc, nowIso) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        const nextDone = nextStatus === 'done';
+        if (item.status === nextStatus && item.done === nextDone && !message) return false;
+        item.status = nextStatus;
+        item.done = nextDone;
+        item.completedAt = nextDone ? (item.completedAt || nowIso) : null;
+        item.updatedAt = nowIso;
+        if (message) {
+          if (!Array.isArray(item.reports)) item.reports = [];
+          item.reports.unshift({
+            id: randomUUID().slice(0, 8),
+            at: nowIso,
+            status: nextStatus,
+            conversationId: fromConv,
+            author,
+            message,
+          });
+          if (item.reports.length > MAX_REPORTS_PER_ITEM) item.reports.length = MAX_REPORTS_PER_ITEM;
+        }
+        pushEvent(doc, nowIso, {
+          type: message ? 'report' : 'status',
+          todoId: item.id,
+          todoTitle: item.title,
+          fromConversationId: fromConv,
+          toConversationId: item.assigneeConversationId,
+          toTitle: item.assigneeTitle,
+          status: nextStatus,
+          message: message || `Status -> ${nextStatus}`,
+        });
+        return true;
+      });
+    }
+
+    if (action === 'assign') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const rawAssignee = input.assigneeConversationId;
+      const clearing = rawAssignee === null || rawAssignee === '' || rawAssignee === undefined;
+      const assigneeId = clearing ? null : normalizeConversationId(rawAssignee);
+      if (!clearing && !assigneeId) throw new Error('Invalid conversation ID');
+      const assigneeTitle = assigneeId ? cleanText(input.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
+      const fromConv = normalizeConversationId(input.fromConversationId);
+      const nextStatus = Object.hasOwn(input, 'status')
+        ? (VALID_TODO_STATUSES.has(input.status) ? input.status : (() => { throw new Error('Invalid todo status'); })())
+        : null;
+      return this._mutate((doc, nowIso) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        let changed = false;
+        if (item.assigneeConversationId !== assigneeId || item.assigneeTitle !== assigneeTitle) {
+          item.assigneeConversationId = assigneeId;
+          item.assigneeTitle = assigneeTitle;
+          changed = true;
+        }
+        if (nextStatus && item.status !== nextStatus) {
+          item.status = nextStatus;
+          item.done = nextStatus === 'done';
+          item.completedAt = item.done ? (item.completedAt || nowIso) : null;
+          changed = true;
+        }
+        if (!changed) return false;
+        item.updatedAt = nowIso;
+        pushEvent(doc, nowIso, {
+          type: 'assign',
+          todoId: item.id,
+          todoTitle: item.title,
+          fromConversationId: fromConv,
+          toConversationId: assigneeId,
+          toTitle: assigneeTitle,
+          status: item.status,
+          message: assigneeId ? `Assigned to ${assigneeTitle || assigneeId.slice(0, 8)}` : 'Unassigned',
+        });
+        return true;
+      });
+    }
+
+    if (action === 'recordDispatch') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const assigneeId = normalizeConversationId(input.assigneeConversationId);
+      if (!assigneeId) throw new Error('Invalid conversation ID');
+      const assigneeTitle = cleanText(input.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN);
+      const fromConv = normalizeConversationId(input.fromConversationId);
+      const message = cleanText(input.message, MAX_REPORT_MSG_LEN);
+      return this._mutate((doc, nowIso) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        const sameAssignee = item.assigneeConversationId === assigneeId;
+        item.assigneeConversationId = assigneeId;
+        if (assigneeTitle || !sameAssignee) item.assigneeTitle = assigneeTitle;
+        item.status = 'in_progress';
+        item.done = false;
+        item.completedAt = null;
+        item.dispatchedAt = nowIso;
+        item.dispatchCount = (Number.isSafeInteger(item.dispatchCount) ? item.dispatchCount : 0) + 1;
+        item.updatedAt = nowIso;
+        pushEvent(doc, nowIso, {
+          type: 'dispatch',
+          todoId: item.id,
+          todoTitle: item.title,
+          fromConversationId: fromConv || doc.coordinator?.conversationId || null,
+          toConversationId: assigneeId,
+          toTitle: item.assigneeTitle || assigneeTitle,
+          status: 'in_progress',
+          message: message || `Dispatched to ${item.assigneeTitle || assigneeId.slice(0, 8)}`,
+        });
+        return true;
+      });
+    }
+
+    if (action === 'report') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const message = cleanText(input.message, MAX_REPORT_MSG_LEN);
+      if (!message) throw new Error('Report message is required');
+      const nextStatus = Object.hasOwn(input, 'status') && input.status !== null && input.status !== undefined && input.status !== ''
+        ? (VALID_TODO_STATUSES.has(input.status) ? input.status : (() => { throw new Error('Invalid todo status'); })())
+        : null;
+      const fromConv = normalizeConversationId(input.conversationId);
+      const author = cleanText(input.author, MAX_AUTHOR_LEN);
+      return this._mutate((doc, nowIso) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        if (nextStatus) {
+          item.status = nextStatus;
+          item.done = nextStatus === 'done';
+          item.completedAt = item.done ? (item.completedAt || nowIso) : null;
+        }
+        if (!Array.isArray(item.reports)) item.reports = [];
+        item.reports.unshift({
+          id: randomUUID().slice(0, 8),
+          at: nowIso,
+          status: nextStatus || item.status,
+          conversationId: fromConv,
+          author,
+          message,
+        });
+        if (item.reports.length > MAX_REPORTS_PER_ITEM) item.reports.length = MAX_REPORTS_PER_ITEM;
+        item.updatedAt = nowIso;
+        pushEvent(doc, nowIso, {
+          type: 'report',
+          todoId: item.id,
+          todoTitle: item.title,
+          fromConversationId: fromConv,
+          toConversationId: item.assigneeConversationId,
+          toTitle: author || item.assigneeTitle,
+          status: item.status,
+          message,
+        });
         return true;
       });
     }
@@ -487,10 +828,39 @@ export class TodoStore {
           }
           if (item.priority !== input.priority) { item.priority = input.priority; changed = true; }
         }
-        if (Object.hasOwn(input, 'done') && typeof input.done === 'boolean' && item.done !== input.done) {
+        if (Object.hasOwn(input, 'status')) {
+          if (typeof input.status !== 'string' || !VALID_TODO_STATUSES.has(input.status)) {
+            throw new Error('Invalid todo status');
+          }
+          const nextDone = input.status === 'done';
+          if (item.status !== input.status || item.done !== nextDone) {
+            item.status = input.status;
+            item.done = nextDone;
+            item.completedAt = nextDone ? (item.completedAt || nowIso) : null;
+            changed = true;
+          }
+        } else if (Object.hasOwn(input, 'done') && typeof input.done === 'boolean' && item.done !== input.done) {
           item.done = input.done;
+          item.status = input.done ? 'done' : (item.dispatchedAt ? 'in_progress' : 'todo');
           item.completedAt = input.done ? nowIso : null;
           changed = true;
+        }
+        if (Object.hasOwn(input, 'assigneeConversationId')) {
+          const clearing = input.assigneeConversationId === null || input.assigneeConversationId === '';
+          const nextAssignee = clearing ? null : normalizeConversationId(input.assigneeConversationId);
+          if (!clearing && !nextAssignee) throw new Error('Invalid conversation ID');
+          const sameAssignee = item.assigneeConversationId === nextAssignee;
+          const nextTitle = nextAssignee
+            ? cleanText(Object.hasOwn(input, 'assigneeTitle') ? input.assigneeTitle : (sameAssignee ? item.assigneeTitle : ''), MAX_ASSIGNEE_TITLE_LEN)
+            : '';
+          if (item.assigneeConversationId !== nextAssignee || item.assigneeTitle !== nextTitle) {
+            item.assigneeConversationId = nextAssignee;
+            item.assigneeTitle = nextTitle;
+            changed = true;
+          }
+        } else if (Object.hasOwn(input, 'assigneeTitle') && item.assigneeConversationId) {
+          const nextTitle = cleanText(input.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN);
+          if (item.assigneeTitle !== nextTitle) { item.assigneeTitle = nextTitle; changed = true; }
         }
         if (changed) item.updatedAt = nowIso;
         return changed;
@@ -529,7 +899,8 @@ export class TodoStore {
           const title = cleanText(raw.title, MAX_TITLE_LEN);
           if (!title) continue;
           const key = normalizeTodoTitle(title);
-          const wantDone = raw.done === true;
+          const rawStatus = typeof raw.status === 'string' && VALID_TODO_STATUSES.has(raw.status) ? raw.status : null;
+          const wantDone = rawStatus ? rawStatus === 'done' : raw.done === true;
           const existing = doc.items.find(entry => normalizeTodoTitle(entry.title) === key && !entry.done)
             || (wantDone ? doc.items.find(entry => normalizeTodoTitle(entry.title) === key) : null);
           if (existing) {
@@ -545,8 +916,24 @@ export class TodoStore {
               const n = cleanText(raw.note, MAX_NOTE_LEN);
               if (n && existing.note !== n) { existing.note = n; itemChanged = true; }
             }
-            if (wantDone && !existing.done) {
-              existing.done = true; existing.completedAt = nowIso; itemChanged = true;
+            if (Object.hasOwn(raw, 'assigneeConversationId')) {
+              const aid = normalizeConversationId(raw.assigneeConversationId);
+              if (aid && existing.assigneeConversationId !== aid) {
+                existing.assigneeConversationId = aid;
+                existing.assigneeTitle = cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN);
+                itemChanged = true;
+              }
+            }
+            if (rawStatus && existing.status !== rawStatus) {
+              existing.status = rawStatus;
+              existing.done = rawStatus === 'done';
+              existing.completedAt = existing.done ? (existing.completedAt || nowIso) : null;
+              itemChanged = true;
+            } else if (wantDone && !existing.done) {
+              existing.done = true;
+              existing.status = 'done';
+              existing.completedAt = nowIso;
+              itemChanged = true;
             }
             if (itemChanged) {
               existing.updatedAt = nowIso;
@@ -554,15 +941,24 @@ export class TodoStore {
             }
           } else {
             if (doc.items.length >= MAX_ITEMS) throw new Error('Todo list is full');
+            const status = wantDone ? 'done' : (rawStatus || 'todo');
+            const assigneeConversationId = normalizeConversationId(raw.assigneeConversationId);
+            const assigneeTitle = assigneeConversationId ? cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
             doc.items.unshift({
               id: randomUUID().slice(0, 8),
               title,
               done: wantDone,
+              status,
               priority: normalizePriority(raw.priority),
               group: cleanText(raw.group, MAX_GROUP_LEN),
               note: cleanText(raw.note, MAX_NOTE_LEN),
               source: normalizeSource(raw.source, defaultSource),
               conversationId: normalizeConversationId(raw.conversationId) || defaultConv,
+              assigneeConversationId,
+              assigneeTitle,
+              dispatchedAt: null,
+              dispatchCount: 0,
+              reports: [],
               createdAt: nowIso,
               updatedAt: nowIso,
               completedAt: wantDone ? nowIso : null,

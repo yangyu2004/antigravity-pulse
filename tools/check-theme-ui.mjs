@@ -335,7 +335,7 @@ try {
   await page.emulateMedia({colorScheme:'dark'});await page.waitForTimeout(1600);
   assert.equal(await page.evaluate(()=>window.testDisposedNode.dataset.pulseTheme),'dark');
   assert.equal(await host.count(),0);report.disposal=true;
-  await page.goto(url+'/');
+  await page.goto(url+'/?view=metrics');
   await page.waitForFunction(()=>document.documentElement.dataset.pulseTheme==='dark');
   await page.emulateMedia({colorScheme:'light'});
   await page.waitForFunction(()=>document.documentElement.dataset.pulseTheme==='light');report.systemFallback=true;

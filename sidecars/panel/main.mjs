@@ -15,6 +15,7 @@ import { readHostTheme } from '../../compat/host-theme.mjs';
 import { panelAppSource,panelPageSource } from './panel-source.mjs';
 import { AppUpdater, releaseRuntimeDirectory } from './updater.mjs';
 import { TitleRenamer } from './title-renamer.mjs';
+import { ConversationBroker, safeBoardErrorMessage } from './conversations.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // The host starts this sidecar in sidecars/panel. Windows holds the process's
@@ -31,16 +32,44 @@ const usage=new DesktopUsage(store,undefined,{host:'app',owns});
 store.onTrajectory=async(scope,id,raw)=>{if(!ownership||await ownership.isOwner())await usage.ingest(scope,id,raw);};
 const preferences=new PreferencesStore();
 const todoStore=new TodoStore({owns:()=>ownership?ownership.isOwner():true});
+const broker=new ConversationBroker({resolveEndpoint:()=>store.client?.server||null});
 const titleRenamer=new TitleRenamer({client:store.client,dataDir:paths.data,owns});
 const updater=new AppUpdater({pluginDir:join(HERE,'..','..'),dataDir:paths.data});
 let activeTurnAt=0;
+const GUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const cleanConvId=raw=>typeof raw==='string'&&GUID_RE.test(raw.trim())?raw.trim().toLowerCase():null;
+const compactTodosForMetrics=snap=>{
+  if(!snap||typeof snap!=='object'||!Array.isArray(snap.items))return snap;
+  return {
+    ...snap,
+    events:[],
+    items:snap.items.map(item=>({
+      ...item,
+      reports:Array.isArray(item.reports)?item.reports.slice(0,1):[],
+    })),
+  };
+};
+const boardSnapshot=async(input={})=>{
+  const [todos,convRes]=await Promise.all([
+    todoStore.snapshot(),
+    broker.listConversations({force:input?.force===true||input?.force==='1'}),
+  ]);
+  return {
+    todos,
+    conversations:convRes.conversations,
+    conversationsAvailable:convRes.available,
+    capabilities:broker.capabilities(),
+    currentConversationId:cleanConvId(input?.conversationId),
+  };
+};
 const metrics = async input => {
   if(ownership&&!await ownership.isOwner())throw Error('Sidecar ownership changed');
   const s=runtimeSettings();
   const base=await store.snapshot(input);if(input?.usageSync===true)void usage.sync(true);
   if(s.autoChineseTitle!==false)titleRenamer.maybeSync(input?.conversationId);
   if(base?.speed?.status==='CASCADE_RUN_STATUS_RUNNING')activeTurnAt=Date.now();
-  return {...base,todos:await todoStore.snapshot(),hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
+  const todosPayload=input?.omitTodos===true?undefined:compactTodosForMetrics(await todoStore.snapshot());
+  return {...base,...(todosPayload!==undefined?{todos:todosPayload}:{}),hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
 };
 const usageSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','usage-ui.cjs'),'utf8');return `window.__agPulseUsageFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
 const updateSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','update-ui.cjs'),'utf8');return `window.__agPulseUpdateFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
@@ -84,12 +113,32 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   app.page('/i18n.js',i18nModule);
   app.page('/theme.js',themeModule);
   app.api('/theme.css',()=>new Response(themeCss(),{contentType:'text/css'}),'GET');
-  app.api('/api/metrics', data => metrics({ conversationId: data.conversationId || null, force: data.force === true || data.force === '1' }), 'GET');
+  app.api('/api/metrics', data => metrics({ conversationId: data.conversationId || null, force: data.force === true || data.force === '1', omitTodos: data.omitTodos === true || data.omitTodos === '1' }), 'GET');
   app.api('/api/integration', () => integration.health, 'GET');
   app.api('/api/preferences',()=>preferences.snapshot(),'GET');
   app.api('/api/preferences',async data=>{try{return await preferences.set(data);}catch{return new Response(JSON.stringify({error:'Language preference could not be saved'}),{status:400,contentType:'application/json'});}},'POST');
   app.api('/api/todos',()=>todoStore.snapshot(),'GET');
   app.api('/api/todos',async data=>{try{if(runtimeSettings().enabled===false)return new Response(JSON.stringify({error:'Plugin disabled'}),{status:403,contentType:'application/json'});if(Buffer.byteLength(JSON.stringify(data??null))>65536)return new Response(JSON.stringify({error:'Todo payload too large'}),{status:413,contentType:'application/json'});return await todoStore.apply(data);}catch(err){return new Response(JSON.stringify({error:safeTodoErrorMessage(err)}),{status:400,contentType:'application/json'});}},'POST');
+  const guardBoardGet=async(fn)=>{
+    if(runtimeSettings().enabled===false)return new Response(JSON.stringify({error:'Plugin disabled'}),{status:403,contentType:'application/json'});
+    if(ownership&&!await ownership.isOwner())return new Response(JSON.stringify({error:'Sidecar ownership changed'}),{status:409,contentType:'application/json'});
+    return fn();
+  };
+  app.api('/api/board',data=>guardBoardGet(()=>boardSnapshot({conversationId:data?.conversationId||null,force:data?.force===true||data?.force==='1'})),'GET');
+  app.api('/api/conversations',data=>guardBoardGet(()=>broker.listConversations({force:data?.force===true||data?.force==='1'})),'GET');
+  const guardBoardPost=async(data,fn)=>{
+    try{
+      if(runtimeSettings().enabled===false)return new Response(JSON.stringify({error:'Plugin disabled'}),{status:403,contentType:'application/json'});
+      if(ownership&&!await ownership.isOwner())return new Response(JSON.stringify({error:'Sidecar ownership changed'}),{status:409,contentType:'application/json'});
+      if(Buffer.byteLength(JSON.stringify(data??null))>65536)return new Response(JSON.stringify({error:'Board payload too large'}),{status:413,contentType:'application/json'});
+      return await fn();
+    }catch(err){
+      return new Response(JSON.stringify({error:safeBoardErrorMessage(err)}),{status:400,contentType:'application/json'});
+    }
+  };
+  app.api('/api/board/dispatch',data=>guardBoardPost(data,()=>broker.dispatchTodo({todoStore,input:data})),'POST');
+  app.api('/api/board/report',data=>guardBoardPost(data,()=>broker.reportTodo({todoStore,input:data})),'POST');
+  app.api('/api/board/digest',data=>guardBoardPost(data,()=>broker.sendDigestToCoordinator({todoStore,input:data})),'POST');
   app.run();
   integration.start();
   let shuttingDown = false;
@@ -148,12 +197,42 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       }
       res.writeHead(405);res.end();return;
     }
+    if (url.pathname === '/api/board/dispatch' || url.pathname === '/api/board/report' || url.pathname === '/api/board/digest') {
+      const sameOrigin=req.headers.origin===`http://${host}`;
+      if(req.headers.origin&&!sameOrigin){res.writeHead(403);res.end();return;}
+      res.setHeader('Cache-Control','no-store');res.setHeader('Content-Type','application/json; charset=utf-8');
+      if(req.method==='POST'&&sameOrigin&&String(req.headers['content-type']).startsWith('application/json')){
+        const chunks=[];let size=0;
+        try {
+          for await(const chunk of req){const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=buf.length;if(size>65536)throw new Error('Board payload too large');chunks.push(buf);}
+          const data=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const out=url.pathname==='/api/board/dispatch'?await broker.dispatchTodo({todoStore,input:data})
+            :url.pathname==='/api/board/report'?await broker.reportTodo({todoStore,input:data})
+            :await broker.sendDigestToCoordinator({todoStore,input:data});
+          res.end(JSON.stringify(out));
+        }catch(err){res.writeHead(400);res.end(JSON.stringify({error:safeBoardErrorMessage(err)}));}
+        return;
+      }
+      res.writeHead(405);res.end();return;
+    }
     if (req.method !== 'GET') { res.writeHead(405); res.end(); return; }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (url.pathname === '/api/board') {
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
+      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(await boardSnapshot({ conversationId: url.searchParams.get('conversationId'), force: url.searchParams.get('force') === '1' }))); }
+      catch { res.writeHead(500); res.end('{"error":"Blackboard unavailable"}'); }
+      return;
+    }
+    if (url.pathname === '/api/conversations') {
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
+      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(await broker.listConversations({ force: url.searchParams.get('force') === '1' }))); }
+      catch { res.writeHead(500); res.end('{"error":"Conversations unavailable"}'); }
+      return;
+    }
     if (url.pathname === '/api/metrics') {
       if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
-      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(await metrics({ conversationId: url.searchParams.get('conversationId'), force: url.searchParams.get('force') === '1' }))); }
+      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(await metrics({ conversationId: url.searchParams.get('conversationId'), force: url.searchParams.get('force') === '1', omitTodos: url.searchParams.get('omitTodos') === '1' }))); }
       catch { res.writeHead(500); res.end('{"error":"数据暂时不可用"}'); }
       return;
     }

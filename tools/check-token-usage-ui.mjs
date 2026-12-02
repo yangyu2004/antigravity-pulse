@@ -56,7 +56,7 @@ try {
     const page=await browser.newPage({viewport:{width:1100,height:900}});
     page.on('pageerror',e=>errors.push(e.message));
     try {
-      await page.goto(origin+(inline?'/fixture':'/'));
+      await page.goto(origin+(inline?'/fixture':'/?view=metrics'));
       const scope=inline?page.locator('#ag-pulse-status-bar'):page.locator('body');
       await scope.locator('#cache-output').waitFor({state:'attached'});
       const expectText=async(id,text)=>{

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0 — 2026-12-02
+
+- **右侧原生 Tab 升级为「共享任务黑板 + 总控跨对话派发」（零调试端口依赖，客户端自动更新永不消失）**：
+  - 将 Antigravity 原生右侧栏面板（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）重构为类蜂群模式的**共享黑板**（`共享黑板` / `指标详情` 双视图 + 顶部常驻精简 `TPS / 缓存 / 上下文 / 5h / 周` 指标条），即使客户端更新重启后未开启 `--remote-debugging-port` 也能 100% 独立运行；有调试端口时底栏浮条与全界面汉化照常共存并共享同一份黑板数据。
+  - **总控与跨对话派发闭环**：
+    - `compat/todos.mjs` 与 `compat/todo-cli.py` 在保持 `schema: 1` 向下兼容前提下，扩展 `coordinator`（总控对话）、五态流转（`todo`/`in_progress`/`review`/`blocked`/`done`）、`assigneeConversationId`/`assigneeTitle`、`dispatchedAt`/`dispatchCount`、`reports[]` 汇报记录与 `events[]` 黑板动态流。
+    - 新增 `sidecars/panel/conversations.mjs`（回环严格校验 `ConversationService` + `agentapi send-message` 异步桥接），提供 `/api/board`、`/api/conversations`、`/api/board/dispatch`、`/api/board/report`、`/api/board/digest` 接口。
+    - `compat/todo-cli.py` 新增 `board`、`conversations`、`coordinator`、`assign`、`dispatch`（支持派给已有对话或一键新建专项对话，自动附带汇报命令）、`report --notify-coordinator`（更新黑板并反向唤醒总控对话），且绕过系统/环境变量代理与重定向。
+    - 右侧黑板支持一键将当前对话设为总控、选择已有对话或新建专项对话派发任务、查看各对话实时运行态绿点、点击卡片或动态流一键跳转目标对话（`window.sidecar.ui.toggleConversation`）、记录进展/验收并同步摘要给总控。
+  - 同步更新 `rules/AGENTS.md` 内置规则，让总控对话与执行对话开箱即具备完整黑板读写、派活与回报能力；已在 macOS Antigravity `2.37.0` 实机验证。
+
 ## 0.9.13 — 2026-12-02
 
 - **修复待办弹窗「✦ 整理当前对话」在 Antigravity `2.36.0` 下无法自动发送提取指令的根因**：

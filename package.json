@@ -1,8 +1,8 @@
 {
   "name": "antigravity-pulse",
-  "version": "0.9.13",
+  "version": "0.10.0",
   "private": true,
-  "description": "Global organized todo checklist (AI + manual dual-entry), token throughput/cache/context & quota monitor, host UI localization, and auto Chinese title renamer for Antigravity",
+  "description": "Native side-pane shared task blackboard (coordinator cross-conversation dispatch & live progress), global todo checklist, token throughput/cache/context & quota monitor, and host UI localization for Antigravity",
   "license": "MIT",
   "scripts": {
     "test": "node --test --test-timeout=60000 sidecars/panel/tests/*.test.mjs cli/tests/*.test.mjs",

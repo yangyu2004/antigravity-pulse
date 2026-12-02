@@ -5,7 +5,7 @@
   ],
   "restart_policy": "always",
   "display_name": "Antigravity Pulse",
-  "description": "Claude 风格对话步骤面板、防卡死监控与新建中文对话自动重命名服务",
+  "description": "右侧原生共享任务黑板（总控跨对话派发/实时运行态/进度回报与一键跳转）及精简吞吐率、缓存、上下文与配额监控",
   "has_web_ui": true,
   "ui_config": {
     "display_name": "Antigravity Pulse",

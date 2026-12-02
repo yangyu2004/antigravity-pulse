@@ -222,3 +222,71 @@ test('RuntimeUi todos bridge enforces enabled gate and action whitelist', async 
   assert.equal((await store.get()).activeCount, 1);
   await ui.stop();
 });
+
+test('TodoStore supports shared blackboard coordinator, assignment, dispatch, status, reports, and legacy schema load', async t => {
+  const dir = await makeTempDir(t);
+  const file = join(dir, 'todos.json');
+  const coordId = '11111111-1111-1111-1111-111111111111';
+  const workerId = '22222222-2222-2222-2222-222222222222';
+  let clock = Date.parse('2026-12-02T07:00:00.000Z');
+  const store = new TodoStore({ file, now: () => (clock += 1000) });
+
+  // Seed legacy v0.9.12 file without coordinator/events/status/reports
+  await writeFile(file, JSON.stringify({
+    schema: 1,
+    revision: 5,
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    items: [{ id: 'leg00001', title: '旧版待办', done: false, priority: 'normal', group: '', note: '', source: 'manual', conversationId: null, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', completedAt: null }],
+  }), 'utf8');
+
+  let view = await store.get();
+  assert.equal(view.items[0].status, 'todo');
+  assert.deepEqual(view.items[0].reports, []);
+  assert.equal(view.coordinator.conversationId, null);
+  assert.equal(view.statusCounts.todo, 1);
+
+  // Set coordinator
+  await assert.rejects(() => store.apply({ action: 'setCoordinator', conversationId: 'not-a-guid' }), /Invalid conversation ID/);
+  view = await store.apply({ action: 'setCoordinator', conversationId: coordId, title: '反重力总控' });
+  assert.equal(view.coordinator.conversationId, coordId);
+  assert.equal(view.coordinator.title, '反重力总控');
+  assert.equal(view.events[0].type, 'coordinator');
+
+  // Assign + record dispatch
+  view = await store.apply({ action: 'assign', id: 'leg00001', assigneeConversationId: workerId, assigneeTitle: '运维群对话' });
+  assert.equal(view.items[0].assigneeConversationId, workerId);
+  assert.equal(view.assignedCount, 1);
+
+  view = await store.apply({ action: 'recordDispatch', id: 'leg00001', assigneeConversationId: workerId, assigneeTitle: '运维群对话', message: '请核查外链' });
+  assert.equal(view.items[0].status, 'in_progress');
+  assert.equal(view.items[0].dispatchCount, 1);
+  assert.ok(view.items[0].dispatchedAt);
+  assert.equal(view.statusCounts.in_progress, 1);
+
+  // Report progress -> review -> done
+  await assert.rejects(() => store.apply({ action: 'report', id: 'leg00001', message: '   ' }), /Report message is required/);
+  view = await store.apply({ action: 'report', id: 'leg00001', status: 'review', message: '已修复待总控验收', author: '运维群对话', conversationId: workerId });
+  assert.equal(view.items[0].status, 'review');
+  assert.equal(view.items[0].done, false);
+  assert.equal(view.items[0].reports.length, 1);
+
+  view = await store.apply({ action: 'setStatus', id: 'leg00001', status: 'done', message: '验收通过' });
+  assert.equal(view.items[0].done, true);
+  assert.equal(view.items[0].status, 'done');
+  assert.ok(view.items[0].completedAt);
+  assert.equal(view.statusCounts.done, 1);
+
+  // Toggle back open restores in_progress since item was previously dispatched
+  view = await store.apply({ action: 'toggle', id: 'leg00001' });
+  assert.equal(view.items[0].done, false);
+  assert.equal(view.items[0].status, 'in_progress');
+
+  // Reassigning / re-dispatching to a different conversation without title must NOT retain previous conversation's title
+  const workerB = '33333333-3333-3333-3333-333333333333';
+  view = await store.apply({ action: 'recordDispatch', id: 'leg00001', assigneeConversationId: workerB, assigneeTitle: '' });
+  assert.equal(view.items[0].assigneeConversationId, workerB);
+  assert.equal(view.items[0].assigneeTitle, '');
+
+  // Invalid non-empty assigneeConversationId on add must reject
+  await assert.rejects(() => store.apply({ action: 'add', title: '非法指派', assigneeConversationId: 'not-a-guid' }), /Invalid conversation ID/);
+});

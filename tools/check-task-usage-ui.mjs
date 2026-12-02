@@ -80,7 +80,7 @@ try {
     page.on('pageerror',error=>errors.push(`${mode}: ${error.message}`));
     if(!inline)await page.addInitScript(id=>{window.sidecar={conversationId:id,fetch:(...args)=>fetch(...args)};},ids.root);
     try {
-      await page.goto(origin+(inline?'/'+mode:'/'));
+      await page.goto(origin+(inline?'/'+mode:'/?view=metrics'));
       const scope=inline?page.locator('#ag-pulse-status-bar'):page.locator('body');
       const expectText=async(id,text)=>page.waitForFunction(({inline,id,text})=>{
         const root=inline?document.getElementById('ag-pulse-status-bar')?.shadowRoot:document;
