@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { endpointFromEnv } from './client.mjs';
+import { diffCalendarDays, localDateString } from '../../compat/todos.mjs';
 
 const execFileAsync = promisify(execFile);
 const CONV_SERVICE = '/product.v1.ConversationService/';
@@ -96,15 +97,17 @@ function normalizeConversation(conv) {
   };
 }
 
-export function buildDispatchBrief({ item, instruction = '', coordinator = null, language = 'zh-CN' }) {
+export function buildDispatchBrief({ item, instruction = '', coordinator = null, language = 'zh-CN', today = localDateString() }) {
   const extra = cleanText(instruction, 1000);
   const coordId = normalizeConvId(coordinator?.conversationId);
   const coordLabel = cleanText(coordinator?.title || '', 80) || (coordId ? coordId.slice(0, 8) : '');
+  const overdueDays = (!item.done && item.dueDate && item.dueDate < today) ? (diffCalendarDays(item.dueDate, today) || 0) : 0;
   if (language === 'en') {
     const lines = [
       `[Blackboard Dispatch][${item.id}] ${item.title}`,
       `Priority: ${item.priority || 'normal'}${item.group ? ` | Group: ${item.group}` : ''}`,
     ];
+    if (item.dueDate) lines.push(`Due: ${item.dueDate}${overdueDays > 0 ? ` (OVERDUE by ${overdueDays}d)` : ''}`);
     if (item.note) lines.push(`Context: ${item.note}`);
     if (extra) lines.push(`Coordinator instruction: ${extra}`);
     if (coordId) lines.push(`Coordinator conversation: ${coordLabel} (${coordId})`);
@@ -118,6 +121,7 @@ export function buildDispatchBrief({ item, instruction = '', coordinator = null,
     `[黑板派发][${item.id}] ${item.title}`,
     `优先级：${item.priority || 'normal'}${item.group ? ` | 分组：${item.group}` : ''}`,
   ];
+  if (item.dueDate) lines.push(`计划日期：${item.dueDate}${overdueDays > 0 ? `（⚠️ 已延期 ${overdueDays} 天）` : ''}`);
   if (item.note) lines.push(`任务说明：${item.note}`);
   if (extra) lines.push(`总控补充指令：${extra}`);
   if (coordId) lines.push(`总控对话：${coordLabel} (${coordId})`);
@@ -128,35 +132,47 @@ export function buildDispatchBrief({ item, instruction = '', coordinator = null,
   return lines.join('\n');
 }
 
-export function buildCoordinatorDigest({ todos, conversations = [], language = 'zh-CN' }) {
+export function buildCoordinatorDigest({ todos, conversations = [], language = 'zh-CN', today = todos?.today || localDateString() }) {
   const items = Array.isArray(todos?.items) ? todos.items.filter(i => !i.done) : [];
   const convMap = new Map((conversations || []).map(c => [c.id, c]));
   const counts = todos?.statusCounts || {};
+  const overdueItems = items
+    .filter(i => i.dueDate && i.dueDate < today)
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || String(a.id).localeCompare(String(b.id)));
+  const overdueSet = new Set(overdueItems.map(i => i.id));
+  const otherItems = items.filter(i => !overdueSet.has(i.id));
+  const ordered = [...overdueItems, ...otherItems].slice(0, 25);
   if (language === 'en') {
+    const overdueTag = overdueItems.length ? ` · OVERDUE ${overdueItems.length}` : '';
     const lines = [
-      `[Blackboard Digest] Open: ${items.length} (Unassigned ${counts.todo || 0} · In progress ${counts.in_progress || 0} · Review ${counts.review || 0} · Blocked ${counts.blocked || 0})`,
+      `[Blackboard Digest · ${today}] Open: ${items.length}${overdueTag} (Unassigned ${counts.todo || 0} · In progress ${counts.in_progress || 0} · Review ${counts.review || 0} · Blocked ${counts.blocked || 0})`,
     ];
-    for (const item of items.slice(0, 25)) {
+    for (const item of ordered) {
       const conv = item.assigneeConversationId ? convMap.get(item.assigneeConversationId) : null;
       const runTag = conv?.running ? ' [RUNNING]' : '';
       const who = item.assigneeConversationId ? ` -> ${conv?.title || item.assigneeTitle || item.assigneeConversationId.slice(0, 8)}${runTag}` : ' -> unassigned';
       const latest = item.reports?.[0]?.message ? ` | Latest: ${item.reports[0].message}` : '';
-      lines.push(`- [${item.id}] (${item.status || 'todo'}/${item.priority}) ${item.title}${who}${latest}`);
+      const ov = (item.dueDate && item.dueDate < today) ? (diffCalendarDays(item.dueDate, today) || 0) : 0;
+      const dueTag = ov > 0 ? `[OVERDUE ${ov}d · ${item.dueDate}] ` : (item.dueDate === today ? '[TODAY] ' : (item.dueDate ? `[${item.dueDate}] ` : ''));
+      lines.push(`- ${dueTag}[${item.id}] (${item.status || 'todo'}/${item.priority}) ${item.title}${who}${latest}`);
     }
     lines.push('');
     lines.push(`Use \`python3 ${DEFAULT_CLI_PATH} dispatch <id> --to <conversation_id> --instruction "..."\` to assign/dispatch tasks.`);
     return lines.join('\n');
   }
+  const overdueTag = overdueItems.length ? ` · ⚠️ 已延期 ${overdueItems.length} 项` : '';
   const lines = [
-    `[共享黑板同步] 当前未完成 ${items.length} 项（待分配 ${counts.todo || 0} · 进行中 ${counts.in_progress || 0} · 待验收 ${counts.review || 0} · 阻塞 ${counts.blocked || 0}）`,
+    `[共享黑板同步 · ${today}] 当前未完成 ${items.length} 项${overdueTag}（待分配 ${counts.todo || 0} · 进行中 ${counts.in_progress || 0} · 待验收 ${counts.review || 0} · 阻塞 ${counts.blocked || 0}）`,
   ];
-  for (const item of items.slice(0, 25)) {
+  for (const item of ordered) {
     const conv = item.assigneeConversationId ? convMap.get(item.assigneeConversationId) : null;
     const runTag = conv?.running ? '[运行中]' : '';
     const who = item.assigneeConversationId ? ` -> ${conv?.title || item.assigneeTitle || item.assigneeConversationId.slice(0, 8)}${runTag}` : ' -> 未指派';
     const latest = item.reports?.[0]?.message ? ` | 最新汇报：${item.reports[0].message}` : '';
     const st = STATUS_LABELS_ZH[item.status || 'todo'] || item.status || '待分配';
-    lines.push(`- [${item.id}] [${st}/${item.priority}] ${item.title}${who}${latest}`);
+    const ov = (item.dueDate && item.dueDate < today) ? (diffCalendarDays(item.dueDate, today) || 0) : 0;
+    const dueTag = ov > 0 ? `[⚠️延期${ov}天 · ${item.dueDate}] ` : (item.dueDate === today ? '[今天] ' : (item.dueDate ? `[${item.dueDate}] ` : ''));
+    lines.push(`- ${dueTag}[${item.id}] [${st}/${item.priority}] ${item.title}${who}${latest}`);
   }
   lines.push('');
   lines.push(`总控可用 \`python3 ${DEFAULT_CLI_PATH} conversations --json\` 查对话 ID，并用 \`python3 ${DEFAULT_CLI_PATH} dispatch <id> --to <对话ID> --instruction "..."\` 派活。`);
@@ -369,7 +385,7 @@ export class ConversationBroker {
     if (rawTarget && newTitle) throw new Error('Specify only one of target conversation or new title');
     const language = input.language === 'en' ? 'en' : 'zh-CN';
     const instruction = cleanText(input.instruction || '', 1000);
-    const brief = buildDispatchBrief({ item, instruction, coordinator: snap.coordinator, language });
+    const brief = buildDispatchBrief({ item, instruction, coordinator: snap.coordinator, language, today: snap.today });
 
     let targetId = null;
     let targetTitle = '';

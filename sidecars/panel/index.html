@@ -6,10 +6,10 @@
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <title>Antigravity Pulse</title>
-  <link rel="stylesheet" href="/theme.css?v=board-v1">
-  <link rel="stylesheet" href="/styles.css?v=board-v1">
+  <link rel="stylesheet" href="/theme.css?v=board-v2">
+  <link rel="stylesheet" href="/styles.css?v=board-v2">
   <script src="/preload.js"></script>
-  <script defer src="/app.js?v=board-v1"></script>
+  <script defer src="/app.js?v=board-v2"></script>
 </head>
 <body>
   <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -65,6 +65,24 @@
         </div>
       </div>
 
+      <section class="week-strip" id="week-strip" aria-label="Weekly schedule">
+        <div class="week-head">
+          <div class="week-nav">
+            <button type="button" class="week-nav-btn" id="week-prev-btn" data-i18n-aria="weekPrev" aria-label="Last week">‹</button>
+            <span class="week-range" id="week-range-label">—</span>
+            <button type="button" class="week-nav-btn" id="week-next-btn" data-i18n-aria="weekNext" aria-label="Next week">›</button>
+            <button type="button" class="week-today-btn" id="week-today-btn" data-i18n="weekGoToday">回今天</button>
+          </div>
+          <div class="scope-switch" role="group" aria-label="Date scope">
+            <button type="button" class="scope-btn" id="scope-day-btn" data-date-scope="day" aria-pressed="true" data-i18n="weekScopeDay">按天</button>
+            <button type="button" class="scope-btn" id="scope-week-btn" data-date-scope="week" aria-pressed="false" data-i18n="weekScopeWeek">本周</button>
+            <button type="button" class="scope-btn" id="scope-unscheduled-btn" data-date-scope="unscheduled" aria-pressed="false" data-i18n="weekScopeUnscheduled">未排期</button>
+            <button type="button" class="scope-btn" id="scope-all-btn" data-date-scope="all" aria-pressed="false" data-i18n="weekScopeAll">全部</button>
+          </div>
+        </div>
+        <div class="week-days" id="week-days" role="group" aria-label="Days of week"></div>
+      </section>
+
       <form class="board-compose" id="board-compose" autocomplete="off">
         <div class="board-compose-row">
           <input type="text" class="board-input" id="board-title-input" maxlength="140" data-i18n-placeholder="todoPlaceholder" placeholder="输入待办事项，回车添加…">
@@ -72,6 +90,7 @@
           <button type="submit" class="board-add-btn" id="board-add-btn" data-i18n="todoAdd">添加</button>
         </div>
         <div class="board-compose-meta">
+          <input type="date" class="board-meta-date" id="board-due-input" data-i18n-aria="dueDateLabel" aria-label="计划日期">
           <input type="text" class="board-meta-input" id="board-group-input" maxlength="24" list="board-group-list" data-i18n-placeholder="todoGroupPlaceholder" placeholder="分组（可选）">
           <datalist id="board-group-list"></datalist>
           <select class="board-meta-select" id="board-assignee-input" aria-label="Assign conversation"></select>

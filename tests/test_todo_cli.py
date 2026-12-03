@@ -284,6 +284,105 @@ class TodoCliTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_due_date_filtering_overdue_and_reschedule(self):
+        from datetime import datetime, timedelta
+        today = datetime.now().astimezone().date()
+        two_days_ago = (today - timedelta(days=2)).isoformat()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        today_s = today.isoformat()
+        tomorrow_s = (today + timedelta(days=1)).isoformat()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'todos.json'
+            r1 = self._run_cli('add', '两天前延期', '--due', two_days_ago, '--json', todos_file=file)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            id_old1 = json.loads(r1.stdout)['item']['id']
+
+            r2 = self._run_cli('add', '昨天延期', '--due', yesterday, '--json', todos_file=file)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            id_old2 = json.loads(r2.stdout)['item']['id']
+
+            r3 = self._run_cli('add', '今日任务', '--due', 'today', '--json', todos_file=file)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(json.loads(r3.stdout)['item']['dueDate'], today_s)
+
+            r4 = self._run_cli('add', '明日任务', '--due', 'tomorrow', '--json', todos_file=file)
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertEqual(json.loads(r4.stdout)['item']['dueDate'], tomorrow_s)
+
+            r5 = self._run_cli('add', '无日期任务', '--json', todos_file=file)
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            id_unsched = json.loads(r5.stdout)['item']['id']
+
+            # Invalid due date fails cleanly
+            r_bad = self._run_cli('add', '非法日期', '--due', '2026-02-30', todos_file=file)
+            self.assertNotEqual(r_bad.returncode, 0)
+
+            # list --overdue returns oldest first
+            r_ov = self._run_cli('list', '--overdue', '--json', todos_file=file)
+            self.assertEqual(r_ov.returncode, 0, r_ov.stderr)
+            ov_data = json.loads(r_ov.stdout)
+            self.assertEqual(ov_data['today'], today_s)
+            self.assertEqual(ov_data['overdueCount'], 2)
+            self.assertEqual([x['id'] for x in ov_data['items']], [id_old1, id_old2])
+
+            # list --date today, --week & --unscheduled
+            r_td = self._run_cli('list', '--date', 'today', '--json', todos_file=file)
+            self.assertEqual(len(json.loads(r_td.stdout)['items']), 1)
+            r_wk = self._run_cli('list', '--week', '--json', todos_file=file)
+            self.assertEqual(r_wk.returncode, 0, r_wk.stderr)
+            self.assertGreaterEqual(len(json.loads(r_wk.stdout)['items']), 1)
+            r_un = self._run_cli('list', '--unscheduled', '--json', todos_file=file)
+            self.assertEqual([x['id'] for x in json.loads(r_un.stdout)['items']], [id_unsched])
+
+            # board text highlights overdue section
+            r_bd_txt = self._run_cli('board', todos_file=file)
+            self.assertEqual(r_bd_txt.returncode, 0, r_bd_txt.stderr)
+            self.assertIn('已延期任务', r_bd_txt.stdout)
+            self.assertIn('延期2天', r_bd_txt.stdout)
+
+            # dispatch --dry-run includes dueDate & overdue marker
+            r_dry = self._run_cli('dispatch', id_old1, '--to', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '--dry-run', todos_file=file)
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            self.assertIn(f'计划日期：{two_days_ago}', r_dry.stdout)
+            self.assertIn('已延期 2 天', r_dry.stdout)
+
+            # reschedule single item & clear
+            r_rs1 = self._run_cli('reschedule', id_unsched, '--due', '+2d', '--json', todos_file=file)
+            self.assertEqual(r_rs1.returncode, 0, r_rs1.stderr)
+            self.assertEqual(json.loads(r_rs1.stdout)['item']['dueDate'], (today + timedelta(days=2)).isoformat())
+
+            r_rs_clr = self._run_cli('reschedule', id_unsched, '--due', 'none', '--json', todos_file=file)
+            self.assertEqual(r_rs_clr.returncode, 0, r_rs_clr.stderr)
+            self.assertIsNone(json.loads(r_rs_clr.stdout)['item']['dueDate'])
+
+            # reschedule --all-overdue moves both overdue items to today
+            r_rs_all = self._run_cli('reschedule', '--all-overdue', '--due', 'today', '--json', todos_file=file)
+            self.assertEqual(r_rs_all.returncode, 0, r_rs_all.stderr)
+            rs_all = json.loads(r_rs_all.stdout)
+            self.assertEqual(rs_all['rescheduled'], 2)
+            self.assertEqual(rs_all['dueDate'], today_s)
+
+            r_ov2 = self._run_cli('list', '--overdue', '--json', todos_file=file)
+            self.assertEqual(json.loads(r_ov2.stdout)['overdueCount'], 0)
+
+            # sync supports dueDate (empty string preserves existing date; explicit 'none' clears)
+            payload = json.dumps([
+                {'title': '同步日期任务', 'dueDate': 'today'},
+                {'title': '今日任务', 'note': '保留日期', 'dueDate': ''},
+            ])
+            r_sync = self._run_cli('sync', '--json', payload, '--output-json', todos_file=file)
+            self.assertEqual(r_sync.returncode, 0, r_sync.stderr)
+            r_all = self._run_cli('list', '--json', todos_file=file)
+            by_title = {x['title']: x for x in json.loads(r_all.stdout)['items']}
+            self.assertEqual(by_title['同步日期任务']['dueDate'], today_s)
+            self.assertEqual(by_title['今日任务']['dueDate'], today_s)
+            r_clr_sync = self._run_cli('sync', '--json', json.dumps([{'title': '同步日期任务', 'dueDate': 'none'}]), '--output-json', todos_file=file)
+            self.assertEqual(r_clr_sync.returncode, 0, r_clr_sync.stderr)
+            r_all2 = self._run_cli('list', '--json', todos_file=file)
+            by_title2 = {x['title']: x for x in json.loads(r_all2.stdout)['items']}
+            self.assertIsNone(by_title2['同步日期任务']['dueDate'])
+
 
 if __name__ == '__main__':
     unittest.main()

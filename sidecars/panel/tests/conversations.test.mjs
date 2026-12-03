@@ -126,8 +126,38 @@ test('ConversationBroker sanitizes errors and degrades cleanly when LS is unavai
   assert.equal(safeBoardErrorMessage(new Error('/Users/secret/path failed')), 'Blackboard action failed');
   assert.equal(safeBoardErrorMessage(new Error('Coordinator conversation is not set')), 'Coordinator conversation is not set');
 
-  const briefEn = buildDispatchBrief({ item: { id: 'abc12345', title: 'Verify backup', priority: 'high', group: 'ops', note: 'Check CRC' }, language: 'en' });
+  const briefEn = buildDispatchBrief({ item: { id: 'abc12345', title: 'Verify backup', priority: 'high', group: 'ops', note: 'Check CRC', dueDate: '2026-12-01' }, language: 'en', today: '2026-12-03' });
   assert.match(briefEn, /\[Blackboard Dispatch\]\[abc12345\] Verify backup/);
-  const digestEn = buildCoordinatorDigest({ todos: { items: [{ id: 'abc12345', title: 'Verify backup', status: 'todo', priority: 'high', done: false }], statusCounts: { todo: 1 } }, language: 'en' });
-  assert.match(digestEn, /\[Blackboard Digest\] Open: 1/);
+  assert.match(briefEn, /Due: 2026-12-01 \(OVERDUE by 2d\)/);
+  const briefZh = buildDispatchBrief({ item: { id: 'abc12345', title: '核查备份', priority: 'high', dueDate: '2026-12-01' }, language: 'zh-CN', today: '2026-12-03' });
+  assert.match(briefZh, /计划日期：2026-12-01（⚠️ 已延期 2 天）/);
+
+  const digestEn = buildCoordinatorDigest({
+    todos: {
+      today: '2026-12-03',
+      items: [
+        { id: 'future01', title: 'Future item', status: 'todo', priority: 'high', done: false, dueDate: '2026-12-05' },
+        { id: 'abc12345', title: 'Verify backup', status: 'todo', priority: 'normal', done: false, dueDate: '2026-12-01' },
+      ],
+      statusCounts: { todo: 2 },
+    },
+    language: 'en',
+  });
+  assert.match(digestEn, /\[Blackboard Digest · 2026-12-03\] Open: 2 · OVERDUE 1/);
+  // Overdue item must be listed BEFORE future item
+  assert.ok(digestEn.indexOf('[OVERDUE 2d · 2026-12-01]') < digestEn.indexOf('Future item'));
+
+  const digestZh = buildCoordinatorDigest({
+    todos: {
+      today: '2026-12-03',
+      items: [
+        { id: 'today001', title: '今日巡检', status: 'todo', priority: 'high', done: false, dueDate: '2026-12-03' },
+        { id: 'old00001', title: '昨日遗留', status: 'todo', priority: 'low', done: false, dueDate: '2026-12-02' },
+      ],
+      statusCounts: { todo: 2 },
+    },
+    language: 'zh-CN',
+  });
+  assert.match(digestZh, /⚠️ 已延期 1 项/);
+  assert.ok(digestZh.indexOf('[⚠️延期1天 · 2026-12-02]') < digestZh.indexOf('[今天] [today001]'));
 });

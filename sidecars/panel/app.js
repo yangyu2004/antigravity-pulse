@@ -19,6 +19,7 @@ const hidden=(id,value)=>{const element=$(id);if(element&&element.hidden!==value
 const compact=n=>typeof n!=='number'||!Number.isFinite(n)?'—':n>=1e9?`${(n/1e9).toFixed(1).replace(/\.0$/,'')}B`:n>=1e6?`${(n/1e6).toFixed(1).replace(/\.0$/,'')}M`:n>=1e3?`${(n/1e3).toFixed(1).replace(/\.0$/,'')}K`:String(n);
 const escHtml=v=>String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const GUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DATE_RE=/^(\d{4})-(\d{2})-(\d{2})$/;
 const VALID_STATUSES=['todo','in_progress','review','blocked','done'];
 
 const chips = [...document.querySelectorAll('[data-card]')];
@@ -37,6 +38,65 @@ let selectedCard = 'speed', cardMotion = null;
 let activeView = new URLSearchParams(location.search).get('view') === 'metrics' ? 'metrics' : 'board';
 let refreshRequest = null, manualRequest = null;
 
+// Local calendar date helpers (strictly local TZ, never UTC date slicing)
+function localTodayStr(){
+  const dt=new Date(Date.now()+serverOffset);
+  return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
+}
+function parseDateUtcMs(str){
+  const m=typeof str==='string'?str.match(DATE_RE):null;
+  if(!m)return null;
+  return Date.UTC(Number(m[1]),Number(m[2])-1,Number(m[3]));
+}
+function formatUtcMs(ms){
+  const d=new Date(ms);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
+}
+function addCalendarDays(dateStr,delta){
+  const ms=parseDateUtcMs(dateStr);
+  return ms===null?dateStr:formatUtcMs(ms+delta*86400000);
+}
+function diffCalendarDays(fromStr,toStr){
+  const a=parseDateUtcMs(fromStr),b=parseDateUtcMs(toStr);
+  return a===null||b===null?null:Math.round((b-a)/86400000);
+}
+function mondayOfWeek(dateStr){
+  const ms=parseDateUtcMs(dateStr);
+  if(ms===null)return dateStr;
+  const offset=(new Date(ms).getUTCDay()+6)%7;
+  return formatUtcMs(ms-offset*86400000);
+}
+function weekdayIndex(dateStr){
+  const ms=parseDateUtcMs(dateStr);
+  return ms===null?0:(new Date(ms).getUTCDay()+6)%7;
+}
+function shortDateMd(dateStr,todayStr){
+  const m=typeof dateStr==='string'?dateStr.match(DATE_RE):null;
+  if(!m)return '';
+  const sameYear=typeof todayStr==='string'&&todayStr.slice(0,4)===m[1];
+  return sameYear?`${m[2]}/${m[3]}`:`${m[1]}/${m[2]}/${m[3]}`;
+}
+function dayNumLabel(dateStr){
+  const m=typeof dateStr==='string'?dateStr.match(DATE_RE):null;
+  return m?String(Number(m[3])):'';
+}
+function weekdayNames(){
+  const list=String(t('weekDaysShort')||'').split(',').map(s=>s.trim()).filter(Boolean);
+  return list.length===7?list:['Mo','Tu','We','Th','Fr','Sa','Su'];
+}
+function formatDayTitle(dateStr,todayStr){
+  const wd=weekdayNames()[weekdayIndex(dateStr)]||'';
+  const wdPrefix=language.language==='en'?wd:(language.language==='zh-TW'?`週${wd}`:`周${wd}`);
+  const md=shortDateMd(dateStr,todayStr);
+  if(dateStr===todayStr)return `${t('dueToday')} · ${md} ${wdPrefix}`;
+  if(dateStr===addCalendarDays(todayStr,1))return `${t('dueTomorrow')} · ${md} ${wdPrefix}`;
+  if(dateStr===addCalendarDays(todayStr,-1))return `${t('dueYesterday')} · ${md} ${wdPrefix}`;
+  return `${md} ${wdPrefix}`;
+}
+function effectiveToday(){
+  return typeof boardTodos?.today==='string'&&DATE_RE.test(boardTodos.today)?boardTodos.today:localTodayStr();
+}
+
 // Shared blackboard state
 let boardTodos = null;
 let latestTodoRev = -1;
@@ -45,6 +105,11 @@ let conversationsAvailable = false;
 let boardSub = 'tasks'; // 'tasks' | 'feed'
 let statusFilter = 'open'; // 'open' | 'todo' | 'in_progress' | 'review' | 'blocked' | 'done'
 let groupFilter = 'all'; // 'all' | 'group:<name>'
+let lastSeenToday = localTodayStr();
+let dateScope = 'day'; // 'day' | 'week' | 'unscheduled' | 'all'
+let selectedDate = lastSeenToday;
+let weekMonday = mondayOfWeek(lastSeenToday);
+let composeDueTouched = false;
 let draftPriority = 'normal';
 let editingId = null;
 let dispatchingId = null;
@@ -54,6 +119,7 @@ let expandedReports = new Set();
 let boardBusy = false;
 let boardBannerTimer = null;
 let lastBoardSig = '';
+let lastWeekSig = '';
 let lastFeedSig = '';
 
 const preferenceRequest=async(input)=>{
@@ -168,7 +234,7 @@ function localize(){
   for(const e of document.querySelectorAll('[data-i18n-placeholder]')){const value=t(e.dataset.i18nPlaceholder);if(e.placeholder!==value)e.placeholder=value;}
   languagePicker?.update();$('language-toggle').dataset.saveFailed=String(preferences.error);if(preferences.error)$('language-toggle').title+=' · '+t('languageSaveFailed');
   syncDraftPriorityButton();
-  lastBoardSig='';lastFeedSig='';
+  lastBoardSig='';lastWeekSig='';lastFeedSig='';
   if($('board-assignee-input'))$('board-assignee-input').dataset.sig='';
   if($('coord-select'))$('coord-select').dataset.sig='';
 }
@@ -400,8 +466,232 @@ function renderCoordinatorBar(){
   }
 }
 
+function syncComposeDueInput(today){
+  const input=$('board-due-input');
+  if(!input||document.activeElement===input)return;
+  if(dateScope==='day')input.value=selectedDate;
+  else if(dateScope==='unscheduled')input.value='';
+  else if(dateScope==='week'){
+    const weekEnd=addCalendarDays(weekMonday,6);
+    input.value=(today>=weekMonday&&today<=weekEnd)?today:weekMonday;
+  }else{
+    input.value=today;
+  }
+}
+
+function renderWeekStrip(items,today,activeGroup){
+  const strip=$('week-strip');
+  if(!strip)return;
+  const visible=boardSub==='tasks';
+  strip.hidden=!visible;
+  if(!visible)return;
+
+  const thisMonday=mondayOfWeek(today);
+  const weekDays=Array.from({length:7},(_,i)=>addCalendarDays(weekMonday,i));
+  const weekSunday=weekDays[6];
+  const weekDiff=Math.round((diffCalendarDays(thisMonday,weekMonday)||0)/7);
+  const showGoToday=!(dateScope==='day'&&selectedDate===today&&weekMonday===thisMonday);
+  const weekTag=weekDiff===0?t('weekThis'):(weekDiff===-1?t('weekPrev'):(weekDiff===1?t('weekNext'):''));
+  const rangeText=`${shortDateMd(weekMonday,today)}–${shortDateMd(weekSunday,today)}${!showGoToday&&weekTag?` · ${weekTag}`:''}`;
+  text('week-range-label',rangeText);
+  const rangeEl=$('week-range-label');
+  if(rangeEl)rangeEl.title=`${weekMonday} – ${weekSunday}${weekTag?` · ${weekTag}`:''}`;
+  hidden('week-today-btn',!showGoToday);
+
+  const scopedItems=activeGroup!==null?items.filter(i=>i.group===activeGroup):items;
+  const unscheduledOpen=scopedItems.filter(i=>!i.done&&!i.dueDate).length;
+  text('scope-unscheduled-btn',`${t('weekScopeUnscheduled')}${unscheduledOpen>0?` (${unscheduledOpen})`:''}`);
+  for(const btn of document.querySelectorAll('[data-date-scope]')){
+    btn.setAttribute('aria-pressed',String(btn.dataset.dateScope===dateScope));
+  }
+
+  const dayStats=new Map();
+  for(const d of weekDays)dayStats.set(d,{active:0,done:0});
+  for(const item of scopedItems){
+    if(!item.dueDate||!dayStats.has(item.dueDate))continue;
+    const st=dayStats.get(item.dueDate);
+    if(item.done)st.done++;
+    else st.active++;
+  }
+
+  const wnames=weekdayNames();
+  const sig=JSON.stringify([weekMonday,selectedDate,dateScope,today,language.language,weekDays.map(d=>{const s=dayStats.get(d);return `${s.active}:${s.done}`;})]);
+  if(sig===lastWeekSig)return;
+  lastWeekSig=sig;
+
+  const daysEl=$('week-days');
+  if(!daysEl)return;
+  daysEl.innerHTML=weekDays.map((d,idx)=>{
+    const st=dayStats.get(d);
+    const isToday=d===today;
+    const isSelected=dateScope==='day'&&selectedDate===d;
+    const hasOverdue=d<today&&st.active>0;
+    const allDone=st.active===0&&st.done>0;
+    const cls=['week-day'];
+    if(isToday)cls.push('is-today');
+    if(isSelected)cls.push('is-selected');
+    if(hasOverdue)cls.push('has-overdue');
+    const badgeHtml=hasOverdue
+      ?`<span class="wd-badge overdue">${st.active}!</span>`
+      :(st.active>0
+        ?`<span class="wd-badge active">${st.active}</span>`
+        :(allDone?'<span class="wd-badge done">✓</span>':'<span class="wd-badge"></span>'));
+    const ariaText=`${d}${st.active?` (${st.active})`:''}`;
+    return `<button type="button" class="${cls.join(' ')}" data-week-day="${escHtml(d)}" aria-pressed="${isSelected}" aria-label="${escHtml(ariaText)}">
+      <span class="wd-top">${escHtml(wnames[idx])}${hasOverdue?'<span class="wd-overdue-dot" aria-hidden="true"></span>':''}</span>
+      <span class="wd-num">${escHtml(dayNumLabel(d))}</span>
+      ${badgeHtml}
+    </button>`;
+  }).join('');
+}
+
+function renderCardHtml(item,ctx){
+  const {today,tomorrow,convMap,coordSet}=ctx;
+  const st=item.done?'done':(item.status||'todo');
+  const liveConv=item.assigneeConversationId?convMap.get(item.assigneeConversationId):null;
+  const isRunning=Boolean(liveConv?.running);
+  const selectVal=dispatchingId===item.id&&dispatchSpawnMode?'__new__':(item.assigneeConversationId||'');
+  const statusOptions=VALID_STATUSES.map(s=>`<option value="${s}"${st===s?' selected':''}>${escHtml(statusLabel(s))}</option>`).join('');
+  const overdueDays=(!item.done&&item.dueDate&&item.dueDate<today)?(diffCalendarDays(item.dueDate,today)||0):0;
+  const isOverdue=overdueDays>0;
+
+  const badges=[];
+  if(isOverdue){
+    badges.push(`<span class="meta-tag due-overdue">⚠ ${escHtml(t('dueOverdueDays',{n:overdueDays}))} · ${escHtml(shortDateMd(item.dueDate,today))}</span>`);
+    badges.push(`<button type="button" class="badge-action-btn" data-card-action="move-today">↪ ${escHtml(t('overdueMoveToday'))}</button>`);
+  }else if(item.dueDate===today){
+    badges.push(`<span class="meta-tag due-today">${escHtml(t('dueToday'))}</span>`);
+  }else if(item.dueDate===tomorrow){
+    badges.push(`<span class="meta-tag due-soon">${escHtml(t('dueTomorrow'))}</span>`);
+  }else if(item.dueDate){
+    badges.push(`<span class="meta-tag due-date">${escHtml(shortDateMd(item.dueDate,today))}</span>`);
+  }else if(!item.done&&(dateScope==='unscheduled'||dateScope==='all')){
+    badges.push(`<button type="button" class="badge-action-btn schedule" data-card-action="move-today">${escHtml(t('scheduleToday'))}</button>`);
+  }
+  if(item.priority==='high')badges.push(`<span class="meta-tag prio-high">${escHtml(t('todoPriorityHigh'))}</span>`);
+  else if(item.priority==='low')badges.push(`<span class="meta-tag">${escHtml(t('todoPriorityLow'))}</span>`);
+  if(item.group)badges.push(`<span class="meta-tag">${escHtml(item.group)}</span>`);
+  if(item.source==='ai')badges.push(`<span class="meta-tag ai">${escHtml(t('todoSourceAi'))}</span>`);
+  if(item.dispatchCount>0)badges.push(`<span class="dispatch-count">×${item.dispatchCount}${item.dispatchedAt?` · ${escHtml(relTime(item.dispatchedAt))}`:''}</span>`);
+
+  let drawerHtml='';
+  if(editingId===item.id){
+    drawerHtml=`<div class="board-drawer" data-drawer="edit">
+      <div class="board-drawer-row"><input type="text" id="board-edit-title" maxlength="140" value="${escHtml(item.title)}"></div>
+      <div class="board-drawer-row">
+        <input type="date" id="board-edit-due" value="${escHtml(item.dueDate||'')}" aria-label="${escHtml(t('dueDateLabel'))}">
+        <button type="button" class="pill-btn subtle" data-card-action="clear-edit-due">${escHtml(t('dueClearBtn'))}</button>
+        <input type="text" id="board-edit-group" maxlength="24" list="board-group-list" value="${escHtml(item.group||'')}" placeholder="${escHtml(t('todoGroupPlaceholder'))}">
+      </div>
+      <div class="board-drawer-row">
+        <input type="text" id="board-edit-note" maxlength="240" value="${escHtml(item.note||'')}" placeholder="${escHtml(t('todoNotePlaceholder'))}">
+      </div>
+      <div class="board-drawer-row">
+        <button type="button" class="pill-btn accent" data-card-action="save-edit">${escHtml(t('todoSave'))}</button>
+        <button type="button" class="pill-btn" data-card-action="cancel-drawer">${escHtml(t('todoCancel'))}</button>
+      </div>
+    </div>`;
+  }else if(dispatchingId===item.id){
+    const spawnMode=dispatchSpawnMode||!item.assigneeConversationId;
+    drawerHtml=`<div class="board-drawer" data-drawer="dispatch">
+      ${spawnMode?`<div class="board-drawer-row">
+        <input type="text" id="board-dispatch-new-title" maxlength="80" value="${escHtml(item.title.slice(0,80))}" placeholder="${escHtml(t('boardNewConvPlaceholder'))}">
+        <select id="board-dispatch-model" aria-label="Model">
+          <option value="flash">flash</option>
+          <option value="pro">pro</option>
+          <option value="flash_lite">flash_lite</option>
+        </select>
+      </div>`:''}
+      <div class="board-drawer-row">
+        <input type="text" id="board-dispatch-instruction" maxlength="1000" placeholder="${escHtml(t('boardInstructionPlaceholder'))}">
+      </div>
+      <div class="board-drawer-row">
+        <button type="button" class="pill-btn accent" data-card-action="confirm-dispatch">${escHtml(t('boardDispatchSend'))}</button>
+        <button type="button" class="pill-btn" data-card-action="cancel-drawer">${escHtml(t('todoCancel'))}</button>
+      </div>
+    </div>`;
+  }else if(reportingId===item.id){
+    const repStatusOpts=VALID_STATUSES.map(s=>`<option value="${s}"${(st==='in_progress'?'done':st)===s?' selected':''}>${escHtml(statusLabel(s))}</option>`).join('');
+    drawerHtml=`<div class="board-drawer" data-drawer="report">
+      <div class="board-drawer-row">
+        <select id="board-report-status" aria-label="Status">${repStatusOpts}</select>
+        <input type="text" id="board-report-msg" maxlength="300" placeholder="${escHtml(t('boardReportPlaceholder'))}">
+      </div>
+      <div class="board-drawer-row">
+        ${coordSet?`<label class="board-check"><input type="checkbox" id="board-report-notify" checked><span>${escHtml(t('boardNotifyCoord'))}</span></label>`:''}
+        <button type="button" class="pill-btn accent" data-card-action="confirm-report">${escHtml(t('boardSubmitReport'))}</button>
+        <button type="button" class="pill-btn" data-card-action="cancel-drawer">${escHtml(t('todoCancel'))}</button>
+      </div>
+    </div>`;
+  }
+
+  const reports=Array.isArray(item.reports)?item.reports:[];
+  let reportsHtml='';
+  if(reports.length){
+    const expanded=expandedReports.has(item.id);
+    const shown=expanded?reports:reports.slice(0,1);
+    reportsHtml=`<div class="board-reports">
+      ${shown.map(r=>`<div class="report-line">
+        ${r.status?`<span class="meta-tag">${escHtml(statusLabel(r.status))}</span>`:''}
+        <span class="report-msg">${r.author?`<strong>${escHtml(r.author)}</strong>: `:''}${escHtml(r.message)}</span>
+        <span class="report-time">${escHtml(relTime(r.at))}</span>
+      </div>`).join('')}
+      ${reports.length>1?`<button type="button" class="report-more-btn" data-card-action="toggle-reports">${expanded?(language.language==='en'?'Show less':(language.language==='zh-TW'?'收起歷史':'收起历史')):(language.language==='en'?`Show all ${reports.length} updates`:(language.language==='zh-TW'?`展開全部 ${reports.length} 條回報`:`展开全部 ${reports.length} 条汇报`))}</button>`:''}
+    </div>`;
+  }
+
+  return `<article class="board-card status-${escHtml(st)}${isOverdue?' is-overdue':''}" data-todo-id="${escHtml(item.id)}">
+    <div class="board-card-head">
+      <select class="status-select" data-card-status data-status="${escHtml(st)}" aria-label="Task status">${statusOptions}</select>
+      <div class="board-card-title-wrap">
+        <div class="board-card-title" data-card-title>${escHtml(item.title)}</div>
+        ${badges.length?`<div class="board-card-badges">${badges.join('')}</div>`:''}
+      </div>
+      <div class="card-icon-actions">
+        <button type="button" class="card-icon-btn" data-card-action="edit" title="${escHtml(t('todoEdit'))}" aria-label="${escHtml(t('todoEdit'))}">✎</button>
+        <button type="button" class="card-icon-btn del" data-card-action="delete" title="${escHtml(t('todoDelete'))}" aria-label="${escHtml(t('todoDelete'))}">×</button>
+      </div>
+    </div>
+    ${item.note?`<p class="board-card-note">${escHtml(item.note)}</p>`:''}
+    <div class="board-assign-row">
+      <span class="conv-dot ${isRunning?'running':'idle'}" title="${escHtml(isRunning?t('boardConvRunning'):t('boardConvIdle'))}"></span>
+      <select class="card-assignee-select" data-card-assignee aria-label="Assigned conversation">${buildConversationOptionHtml(selectVal,true)}</select>
+      ${item.assigneeConversationId?`<button type="button" class="pill-btn" data-card-action="jump" title="${escHtml(t('boardOpenConv'))}">↗ ${escHtml(t('boardJumpCoord'))}</button>`:''}
+      <button type="button" class="pill-btn accent" data-card-action="dispatch">${escHtml(item.dispatchCount>0?t('boardRedispatch'):t('boardDispatch'))}</button>
+      <button type="button" class="pill-btn" data-card-action="report">${escHtml(t('boardReportBtn'))}</button>
+    </div>
+    ${drawerHtml}
+    ${reportsHtml}
+  </article>`;
+}
+
+function renderOverdueSectionHtml(overdueItems,ctx){
+  if(!overdueItems.length)return '';
+  return `<section class="overdue-section" id="board-overdue-box" aria-label="Overdue tasks">
+    <div class="overdue-head">
+      <span class="overdue-title">⚠ ${escHtml(t('overdueSectionTitle',{n:overdueItems.length}))}</span>
+      <button type="button" class="pill-btn danger-solid" data-board-action="reschedule-all-overdue">↪ ${escHtml(t('overdueMoveAllToday'))}</button>
+    </div>
+    ${overdueItems.map(item=>renderCardHtml(item,ctx)).join('')}
+  </section>`;
+}
+
 function renderBoard(force=false){
   const todos=boardTodos||{items:[],events:[],activeCount:0,doneCount:0,groups:[],statusCounts:{todo:0,in_progress:0,review:0,blocked:0,done:0},coordinator:{conversationId:null,title:''}};
+  const today=effectiveToday();
+  if(today!==lastSeenToday){
+    const wasOnToday=selectedDate===lastSeenToday;
+    const wasOnThisWeek=weekMonday===mondayOfWeek(lastSeenToday);
+    lastSeenToday=today;
+    if(wasOnToday)selectedDate=today;
+    if(wasOnThisWeek)weekMonday=mondayOfWeek(today);
+    if(!composeDueTouched)syncComposeDueInput(today);
+    lastBoardSig='';lastWeekSig='';
+  }else if(!composeDueTouched&&$('board-due-input')&&!$('board-due-input').dataset.initialized){
+    $('board-due-input').dataset.initialized='1';
+    syncComposeDueInput(today);
+  }
+
   syncStaticConvSelects();
   renderCoordinatorBar();
 
@@ -445,8 +735,8 @@ function renderBoard(force=false){
       dl.innerHTML=groups.map(g=>`<option value="${escHtml(g)}"></option>`).join('');
     }
   }
-  const activeGroup=groupFilter.startsWith('group:')?groupFilter.slice(6):null;
-  if(activeGroup!==null&&!groups.includes(activeGroup))groupFilter='all';
+  let activeGroup=groupFilter.startsWith('group:')?groupFilter.slice(6):null;
+  if(activeGroup!==null&&!groups.includes(activeGroup)){groupFilter='all';activeGroup=null;}
   const groupBar=$('board-group-bar');
   if(groupBar){
     const showGroups=boardSub==='tasks'&&groups.length>0;
@@ -460,6 +750,8 @@ function renderBoard(force=false){
     }
   }
 
+  renderWeekStrip(items,today,activeGroup);
+
   if(boardSub==='feed'){
     renderFeed(events,force);
     return;
@@ -471,7 +763,7 @@ function renderBoard(force=false){
   const interactingInList=Boolean(listEl&&activeEl&&listEl.contains(activeEl)&&activeEl.matches('input,textarea,select'));
   if(!force&&(editingId||dispatchingId||reportingId||interactingInList))return;
 
-  const filtered=items.filter(item=>{
+  const baseMatches=items.filter(item=>{
     const st=item.done?'done':(item.status||'todo');
     if(statusFilter==='open'){if(item.done)return false;}
     else if(st!==statusFilter)return false;
@@ -482,117 +774,106 @@ function renderBoard(force=false){
   const convMap=new Map(conversations.map(c=>[c.id,c]));
   const convRunSig=conversations.map(c=>`${c.id}:${c.running?1:0}:${c.title}`).join(',');
   const minuteBucket=Math.floor((Date.now()+serverOffset)/60000);
-  const sig=JSON.stringify([todos.revision,statusFilter,groupFilter,language.language,editingId,dispatchingId,dispatchSpawnMode,reportingId,[...expandedReports],convRunSig,minuteBucket]);
+  const sig=JSON.stringify([todos.revision,today,dateScope,selectedDate,weekMonday,statusFilter,groupFilter,language.language,editingId,dispatchingId,dispatchSpawnMode,reportingId,[...expandedReports],convRunSig,minuteBucket]);
   if(!force&&sig===lastBoardSig)return;
   lastBoardSig=sig;
 
   if(!listEl)return;
-  if(!filtered.length){
-    const msg=items.length===0?t('boardEmptyTasks'):(statusFilter==='done'?t('todoEmptyDone'):t('todoEmptyFiltered'));
-    listEl.innerHTML=`<p class="board-empty">${escHtml(msg)}</p>`;
-    return;
+  const ctx={today,tomorrow:addCalendarDays(today,1),convMap,coordSet:Boolean(todos.coordinator?.conversationId)};
+  const overdueMatches=statusFilter==='done'
+    ?[]
+    :baseMatches
+      .filter(i=>!i.done&&i.dueDate&&i.dueDate<today)
+      .sort((a,b)=>a.dueDate.localeCompare(b.dueDate)||String(a.id).localeCompare(String(b.id)));
+  const overdueSet=new Set(overdueMatches.map(i=>i.id));
+
+  const groupScopedItems=activeGroup!==null?items.filter(i=>i.group===activeGroup):items;
+  const unscheduledOpenCount=groupScopedItems.filter(i=>!i.done&&!i.dueDate).length;
+
+  const parts=[];
+
+  if(dateScope==='day'){
+    const dayAll=groupScopedItems.filter(i=>i.dueDate===selectedDate);
+    const dayDoneTotal=dayAll.filter(i=>i.done).length;
+    const dayTotal=dayAll.length;
+    const allClear=dayTotal>0&&dayDoneTotal===dayTotal;
+    const pct=dayTotal>0?Math.round((dayDoneTotal/dayTotal)*100):0;
+    const progressHtml=dayTotal>0
+      ?`<div class="day-focus-progress">
+          <span class="day-focus-stat${allClear?' all-clear':''}">${escHtml(allClear?t('dayAllClear',{total:dayTotal}):t('dayProgress',{done:dayDoneTotal,total:dayTotal}))}</span>
+          <span class="day-progress-track${allClear?' all-clear':''}"><i style="width:${pct}%"></i></span>
+        </div>`
+      :'';
+    parts.push(`<div class="day-focus-bar">
+      <span class="day-focus-title">${escHtml(formatDayTitle(selectedDate,today))}</span>
+      ${progressHtml}
+    </div>`);
+
+    // On Today view, pin ALL overdue items at top; on past day view, that day's overdue items appear directly below.
+    if(selectedDate===today&&overdueMatches.length>0){
+      parts.push(renderOverdueSectionHtml(overdueMatches,ctx));
+    }
+
+    const dayItems=baseMatches.filter(i=>i.dueDate===selectedDate);
+    if(dayItems.length){
+      parts.push(dayItems.map(item=>renderCardHtml(item,ctx)).join(''));
+    }else if(!(selectedDate===today&&overdueMatches.length>0)){
+      const emptyMsg=items.length===0?t('boardEmptyTasks'):(statusFilter==='done'?t('todoEmptyDone'):t('dayEmpty'));
+      parts.push(`<p class="board-empty">${escHtml(emptyMsg)}</p>`);
+    }
+
+    if(statusFilter==='open'&&dayDoneTotal>0){
+      parts.push(`<div class="board-hint-bar">
+        <span>✓ ${escHtml(t('dayDoneHint',{n:dayDoneTotal}))}</span>
+        <button type="button" class="pill-btn" data-board-action="open-day-done">${escHtml(t('dayViewDoneBtn'))}</button>
+      </div>`);
+    }
+    if(statusFilter!=='done'&&unscheduledOpenCount>0){
+      parts.push(`<div class="board-hint-bar">
+        <span>${escHtml(t('unscheduledHint',{n:unscheduledOpenCount}))}</span>
+        <button type="button" class="pill-btn accent" data-board-action="open-unscheduled">${escHtml(t('unscheduledViewBtn'))} →</button>
+      </div>`);
+    }
+  }else if(dateScope==='week'){
+    if(overdueMatches.length>0){
+      parts.push(renderOverdueSectionHtml(overdueMatches,ctx));
+    }
+    const weekDays=Array.from({length:7},(_,i)=>addCalendarDays(weekMonday,i));
+    let anyDayCards=false;
+    for(const d of weekDays){
+      const dItems=baseMatches.filter(i=>i.dueDate===d&&!overdueSet.has(i.id));
+      if(!dItems.length)continue;
+      anyDayCards=true;
+      parts.push(`<div class="day-group-head">
+        <button type="button" class="day-group-btn${d===today?' is-today':''}" data-jump-day="${escHtml(d)}">${escHtml(formatDayTitle(d,today))}</button>
+        <span class="day-group-count">${dItems.length}</span>
+      </div>`);
+      parts.push(dItems.map(item=>renderCardHtml(item,ctx)).join(''));
+    }
+    if(!anyDayCards&&!overdueMatches.length){
+      parts.push(`<p class="board-empty">${escHtml(items.length===0?t('boardEmptyTasks'):t('weekEmpty'))}</p>`);
+    }
+  }else if(dateScope==='unscheduled'){
+    const unsched=baseMatches.filter(i=>!i.dueDate);
+    if(unsched.length){
+      parts.push(unsched.map(item=>renderCardHtml(item,ctx)).join(''));
+    }else{
+      parts.push(`<p class="board-empty">${escHtml(items.length===0?t('boardEmptyTasks'):(statusFilter==='done'?t('todoEmptyDone'):t('todoEmptyFiltered')))}</p>`);
+    }
+  }else{
+    // 'all'
+    if(overdueMatches.length>0){
+      parts.push(renderOverdueSectionHtml(overdueMatches,ctx));
+    }
+    const rest=baseMatches.filter(i=>!overdueSet.has(i.id));
+    if(rest.length){
+      parts.push(rest.map(item=>renderCardHtml(item,ctx)).join(''));
+    }else if(!overdueMatches.length){
+      parts.push(`<p class="board-empty">${escHtml(items.length===0?t('boardEmptyTasks'):(statusFilter==='done'?t('todoEmptyDone'):t('todoEmptyFiltered')))}</p>`);
+    }
   }
 
-  const coordSet=Boolean(todos.coordinator?.conversationId);
-  listEl.innerHTML=filtered.map(item=>{
-    const st=item.done?'done':(item.status||'todo');
-    const liveConv=item.assigneeConversationId?convMap.get(item.assigneeConversationId):null;
-    const isRunning=Boolean(liveConv?.running);
-    const selectVal=dispatchingId===item.id&&dispatchSpawnMode?'__new__':(item.assigneeConversationId||'');
-    const statusOptions=VALID_STATUSES.map(s=>`<option value="${s}"${st===s?' selected':''}>${escHtml(statusLabel(s))}</option>`).join('');
-    const badges=[];
-    if(item.priority==='high')badges.push(`<span class="meta-tag prio-high">${escHtml(t('todoPriorityHigh'))}</span>`);
-    else if(item.priority==='low')badges.push(`<span class="meta-tag">${escHtml(t('todoPriorityLow'))}</span>`);
-    if(item.group)badges.push(`<span class="meta-tag">${escHtml(item.group)}</span>`);
-    if(item.source==='ai')badges.push(`<span class="meta-tag ai">${escHtml(t('todoSourceAi'))}</span>`);
-    if(item.dispatchCount>0)badges.push(`<span class="dispatch-count">×${item.dispatchCount}${item.dispatchedAt?` · ${escHtml(relTime(item.dispatchedAt))}`:''}</span>`);
-
-    let drawerHtml='';
-    if(editingId===item.id){
-      drawerHtml=`<div class="board-drawer" data-drawer="edit">
-        <div class="board-drawer-row"><input type="text" id="board-edit-title" maxlength="140" value="${escHtml(item.title)}"></div>
-        <div class="board-drawer-row">
-          <input type="text" id="board-edit-group" maxlength="24" list="board-group-list" value="${escHtml(item.group||'')}" placeholder="${escHtml(t('todoGroupPlaceholder'))}">
-          <input type="text" id="board-edit-note" maxlength="240" value="${escHtml(item.note||'')}" placeholder="${escHtml(t('todoNotePlaceholder'))}">
-        </div>
-        <div class="board-drawer-row">
-          <button type="button" class="pill-btn accent" data-card-action="save-edit">${escHtml(t('todoSave'))}</button>
-          <button type="button" class="pill-btn" data-card-action="cancel-drawer">${escHtml(t('todoCancel'))}</button>
-        </div>
-      </div>`;
-    }else if(dispatchingId===item.id){
-      const spawnMode=dispatchSpawnMode||!item.assigneeConversationId;
-      drawerHtml=`<div class="board-drawer" data-drawer="dispatch">
-        ${spawnMode?`<div class="board-drawer-row">
-          <input type="text" id="board-dispatch-new-title" maxlength="80" value="${escHtml(item.title.slice(0,80))}" placeholder="${escHtml(t('boardNewConvPlaceholder'))}">
-          <select id="board-dispatch-model" aria-label="Model">
-            <option value="flash">flash</option>
-            <option value="pro">pro</option>
-            <option value="flash_lite">flash_lite</option>
-          </select>
-        </div>`:''}
-        <div class="board-drawer-row">
-          <input type="text" id="board-dispatch-instruction" maxlength="1000" placeholder="${escHtml(t('boardInstructionPlaceholder'))}">
-        </div>
-        <div class="board-drawer-row">
-          <button type="button" class="pill-btn accent" data-card-action="confirm-dispatch">${escHtml(t('boardDispatchSend'))}</button>
-          <button type="button" class="pill-btn" data-card-action="cancel-drawer">${escHtml(t('todoCancel'))}</button>
-        </div>
-      </div>`;
-    }else if(reportingId===item.id){
-      const repStatusOpts=VALID_STATUSES.map(s=>`<option value="${s}"${(st==='in_progress'?'done':st)===s?' selected':''}>${escHtml(statusLabel(s))}</option>`).join('');
-      drawerHtml=`<div class="board-drawer" data-drawer="report">
-        <div class="board-drawer-row">
-          <select id="board-report-status" aria-label="Status">${repStatusOpts}</select>
-          <input type="text" id="board-report-msg" maxlength="300" placeholder="${escHtml(t('boardReportPlaceholder'))}">
-        </div>
-        <div class="board-drawer-row">
-          ${coordSet?`<label class="board-check"><input type="checkbox" id="board-report-notify" checked><span>${escHtml(t('boardNotifyCoord'))}</span></label>`:''}
-          <button type="button" class="pill-btn accent" data-card-action="confirm-report">${escHtml(t('boardSubmitReport'))}</button>
-          <button type="button" class="pill-btn" data-card-action="cancel-drawer">${escHtml(t('todoCancel'))}</button>
-        </div>
-      </div>`;
-    }
-
-    const reports=Array.isArray(item.reports)?item.reports:[];
-    let reportsHtml='';
-    if(reports.length){
-      const expanded=expandedReports.has(item.id);
-      const shown=expanded?reports:reports.slice(0,1);
-      reportsHtml=`<div class="board-reports">
-        ${shown.map(r=>`<div class="report-line">
-          ${r.status?`<span class="meta-tag">${escHtml(statusLabel(r.status))}</span>`:''}
-          <span class="report-msg">${r.author?`<strong>${escHtml(r.author)}</strong>: `:''}${escHtml(r.message)}</span>
-          <span class="report-time">${escHtml(relTime(r.at))}</span>
-        </div>`).join('')}
-        ${reports.length>1?`<button type="button" class="report-more-btn" data-card-action="toggle-reports">${expanded?(language.language==='en'?'Show less':(language.language==='zh-TW'?'收起歷史':'收起历史')):(language.language==='en'?`Show all ${reports.length} updates`:(language.language==='zh-TW'?`展開全部 ${reports.length} 條回報`:`展开全部 ${reports.length} 条汇报`))}</button>`:''}
-      </div>`;
-    }
-
-    return `<article class="board-card status-${escHtml(st)}" data-todo-id="${escHtml(item.id)}">
-      <div class="board-card-head">
-        <select class="status-select" data-card-status data-status="${escHtml(st)}" aria-label="Task status">${statusOptions}</select>
-        <div class="board-card-title-wrap">
-          <div class="board-card-title" data-card-title>${escHtml(item.title)}</div>
-          ${badges.length?`<div class="board-card-badges">${badges.join('')}</div>`:''}
-        </div>
-        <div class="card-icon-actions">
-          <button type="button" class="card-icon-btn" data-card-action="edit" title="${escHtml(t('todoEdit'))}" aria-label="${escHtml(t('todoEdit'))}">✎</button>
-          <button type="button" class="card-icon-btn del" data-card-action="delete" title="${escHtml(t('todoDelete'))}" aria-label="${escHtml(t('todoDelete'))}">×</button>
-        </div>
-      </div>
-      ${item.note?`<p class="board-card-note">${escHtml(item.note)}</p>`:''}
-      <div class="board-assign-row">
-        <span class="conv-dot ${isRunning?'running':'idle'}" title="${escHtml(isRunning?t('boardConvRunning'):t('boardConvIdle'))}"></span>
-        <select class="card-assignee-select" data-card-assignee aria-label="Assigned conversation">${buildConversationOptionHtml(selectVal,true)}</select>
-        ${item.assigneeConversationId?`<button type="button" class="pill-btn" data-card-action="jump" title="${escHtml(t('boardOpenConv'))}">↗ ${escHtml(t('boardJumpCoord'))}</button>`:''}
-        <button type="button" class="pill-btn accent" data-card-action="dispatch">${escHtml(item.dispatchCount>0?t('boardRedispatch'):t('boardDispatch'))}</button>
-        <button type="button" class="pill-btn" data-card-action="report">${escHtml(t('boardReportBtn'))}</button>
-      </div>
-      ${drawerHtml}
-      ${reportsHtml}
-    </article>`;
-  }).join('');
+  listEl.innerHTML=parts.join('');
 }
 
 function renderFeed(events,force=false){
@@ -666,21 +947,71 @@ $('coord-digest-btn')?.addEventListener('click',async()=>{
   }
 });
 
+$('week-prev-btn')?.addEventListener('click',()=>{
+  weekMonday=addCalendarDays(weekMonday,-7);
+  if(dateScope==='day')selectedDate=addCalendarDays(selectedDate,-7);
+  composeDueTouched=false;
+  syncComposeDueInput(effectiveToday());
+  renderBoard(true);
+});
+$('week-next-btn')?.addEventListener('click',()=>{
+  weekMonday=addCalendarDays(weekMonday,7);
+  if(dateScope==='day')selectedDate=addCalendarDays(selectedDate,7);
+  composeDueTouched=false;
+  syncComposeDueInput(effectiveToday());
+  renderBoard(true);
+});
+$('week-today-btn')?.addEventListener('click',()=>{
+  const td=effectiveToday();
+  dateScope='day';selectedDate=td;weekMonday=mondayOfWeek(td);
+  composeDueTouched=false;
+  syncComposeDueInput(td);
+  renderBoard(true);
+});
+for(const btn of document.querySelectorAll('[data-date-scope]')){
+  btn.addEventListener('click',()=>{
+    dateScope=btn.dataset.dateScope||'day';
+    const td=effectiveToday();
+    if(dateScope==='day'){
+      const weekEnd=addCalendarDays(weekMonday,6);
+      if(selectedDate<weekMonday||selectedDate>weekEnd){
+        selectedDate=(td>=weekMonday&&td<=weekEnd)?td:weekMonday;
+      }
+    }
+    composeDueTouched=false;
+    syncComposeDueInput(td);
+    renderBoard(true);
+  });
+}
+$('week-days')?.addEventListener('click',(e)=>{
+  const dayBtn=e.target?.closest?.('[data-week-day]');
+  if(!dayBtn?.dataset?.weekDay)return;
+  dateScope='day';
+  selectedDate=dayBtn.dataset.weekDay;
+  weekMonday=mondayOfWeek(selectedDate);
+  composeDueTouched=false;
+  syncComposeDueInput(effectiveToday());
+  renderBoard(true);
+});
+$('board-due-input')?.addEventListener('change',()=>{composeDueTouched=true;});
+
 $('board-prio-btn')?.addEventListener('click',()=>{
   draftPriority=draftPriority==='normal'?'high':(draftPriority==='high'?'low':'normal');
   syncDraftPriorityButton();
 });
 $('board-compose')?.addEventListener('submit',async(e)=>{
   e.preventDefault();
-  const titleInput=$('board-title-input'),groupInput=$('board-group-input'),assigneeSel=$('board-assignee-input');
+  const titleInput=$('board-title-input'),groupInput=$('board-group-input'),assigneeSel=$('board-assignee-input'),dueInput=$('board-due-input');
   const title=(titleInput?.value||'').trim();
   if(!title){titleInput?.focus();return;}
   const assigneeId=assigneeSel?.value||'';
   const conv=conversations.find(c=>c.id===assigneeId);
+  const dueDate=(dueInput?.value||'').trim()||null;
   const res=await runTodoMutation({
     action:'add',
     title,
     group:(groupInput?.value||'').trim(),
+    dueDate,
     priority:draftPriority,
     source:'manual',
     conversationId:currentConvId(),
@@ -691,6 +1022,15 @@ $('board-compose')?.addEventListener('submit',async(e)=>{
     if(titleInput){titleInput.value='';titleInput.focus();}
     draftPriority='normal';
     syncDraftPriorityButton();
+    if(dueDate&&dateScope==='day'&&dueDate!==selectedDate){
+      selectedDate=dueDate;
+      weekMonday=mondayOfWeek(dueDate);
+    }else if(!dueDate&&dateScope==='day'){
+      dateScope='unscheduled';
+    }
+    composeDueTouched=false;
+    syncComposeDueInput(effectiveToday());
+    renderBoard(true);
   }
 });
 
@@ -750,6 +1090,37 @@ $('board-task-list')?.addEventListener('dblclick',(e)=>{
 });
 
 $('board-task-list')?.addEventListener('click',async(e)=>{
+  const jumpDayBtn=e.target?.closest?.('[data-jump-day]');
+  if(jumpDayBtn?.dataset?.jumpDay){
+    dateScope='day';
+    selectedDate=jumpDayBtn.dataset.jumpDay;
+    weekMonday=mondayOfWeek(selectedDate);
+    composeDueTouched=false;
+    syncComposeDueInput(effectiveToday());
+    renderBoard(true);
+    return;
+  }
+  const boardActionBtn=e.target?.closest?.('[data-board-action]');
+  if(boardActionBtn){
+    const act=boardActionBtn.dataset.boardAction;
+    if(act==='reschedule-all-overdue'){
+      const td=effectiveToday();
+      const box=$('board-overdue-box');
+      const ids=box?[...box.querySelectorAll('.board-card[data-todo-id]')].map(el=>el.dataset.todoId).filter(Boolean):[];
+      if(!ids.length)return;
+      const res=await runTodoMutation({action:'rescheduleOverdue',targetDate:td,ids});
+      if(res)showBanner(t('overdueMovedAll',{n:ids.length}),false,2800);
+      return;
+    }
+    if(act==='open-unscheduled'){
+      dateScope='unscheduled';composeDueTouched=false;syncComposeDueInput(effectiveToday());renderBoard(true);
+      return;
+    }
+    if(act==='open-day-done'){
+      statusFilter='done';renderBoard(true);
+      return;
+    }
+  }
   const actionBtn=e.target?.closest?.('[data-card-action]');
   if(!actionBtn)return;
   const card=actionBtn.closest('.board-card');
@@ -758,6 +1129,15 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
   const action=actionBtn.dataset.cardAction;
   const item=(boardTodos?.items||[]).find(x=>x.id===id);
 
+  if(action==='move-today'){
+    await runTodoMutation({action:'setDueDate',id,dueDate:effectiveToday()});
+    return;
+  }
+  if(action==='clear-edit-due'){
+    const inp=$('board-edit-due');
+    if(inp)inp.value='';
+    return;
+  }
   if(action==='delete'){
     if(editingId===id)editingId=null;
     if(dispatchingId===id)dispatchingId=null;
@@ -786,6 +1166,7 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
       title,
       group:($('board-edit-group')?.value||'').trim(),
       note:($('board-edit-note')?.value||'').trim(),
+      dueDate:($('board-edit-due')?.value||'').trim()||null,
     });
     if(res){editingId=null;renderBoard(true);}
     return;

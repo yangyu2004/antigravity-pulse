@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TodoStore } from '../../../compat/todos.mjs';
+import { TodoStore, localDateString, normalizeDueDate, diffCalendarDays } from '../../../compat/todos.mjs';
 import { RuntimeUi } from '../../../compat/runtime-ui.mjs';
 
 async function makeTempDir(t) {
@@ -241,6 +241,7 @@ test('TodoStore supports shared blackboard coordinator, assignment, dispatch, st
 
   let view = await store.get();
   assert.equal(view.items[0].status, 'todo');
+  assert.equal(view.items[0].dueDate, null);
   assert.deepEqual(view.items[0].reports, []);
   assert.equal(view.coordinator.conversationId, null);
   assert.equal(view.statusCounts.todo, 1);
@@ -289,4 +290,100 @@ test('TodoStore supports shared blackboard coordinator, assignment, dispatch, st
 
   // Invalid non-empty assigneeConversationId on add must reject
   await assert.rejects(() => store.apply({ action: 'add', title: '非法指派', assigneeConversationId: 'not-a-guid' }), /Invalid conversation ID/);
+});
+
+test('TodoStore dueDate scheduling, overdue counts, midnight rollover cache invalidation, and rescheduleOverdue', async t => {
+  const dir = await makeTempDir(t);
+  const file = join(dir, 'todos.json');
+  // Use local noon on 2026-12-03 so localDateString is guaranteed 2026-12-03 in every timezone
+  let clock = new Date(2026, 11, 3, 12, 0, 0).getTime();
+  const store = new TodoStore({ file, now: () => clock });
+
+  assert.equal(localDateString(clock), '2026-12-03');
+  assert.equal(normalizeDueDate('today', clock), '2026-12-03');
+  assert.equal(normalizeDueDate('tomorrow', clock), '2026-12-04');
+  assert.equal(normalizeDueDate('+3d', clock), '2026-12-06');
+  assert.equal(normalizeDueDate('none', clock), null);
+  assert.equal(normalizeDueDate('clear', clock), null);
+  assert.equal(normalizeDueDate('2026-02-30', clock), undefined);
+  assert.equal(normalizeDueDate('not-a-date', clock), undefined);
+  assert.equal(diffCalendarDays('2026-12-01', '2026-12-03'), 2);
+  assert.equal(diffCalendarDays('2026-02-30', '2026-12-03'), null);
+
+  // Add overdue, today, future, and unscheduled items
+  let view = await store.apply({ action: 'add', title: '两天前遗留', dueDate: '2026-12-01', priority: 'high' });
+  const idOld1 = view.items[0].id;
+  clock += 1000;
+  view = await store.apply({ action: 'add', title: '昨天遗留', dueDate: '2026-12-02' });
+  const idOld2 = view.items.find(i => i.title === '昨天遗留').id;
+  clock += 1000;
+  view = await store.apply({ action: 'add', title: '今天要完成', dueDate: 'today' });
+  const idToday = view.items.find(i => i.title === '今天要完成').id;
+  clock += 1000;
+  view = await store.apply({ action: 'add', title: '明天排期', dueDate: 'tomorrow' });
+  clock += 1000;
+  view = await store.apply({ action: 'add', title: '未排期任务' });
+  const idUnsched = view.items.find(i => i.title === '未排期任务').id;
+
+  assert.equal(view.today, '2026-12-03');
+  assert.equal(view.overdueCount, 2);
+  assert.equal(view.todayActiveCount, 1);
+  assert.equal(view.todayDoneCount, 0);
+  assert.equal(view.unscheduledCount, 1);
+  assert.equal(view.items.find(i => i.id === idToday).dueDate, '2026-12-03');
+  assert.equal(view.items.find(i => i.id === idUnsched).dueDate, null);
+
+  // Reject invalid due date
+  await assert.rejects(() => store.apply({ action: 'add', title: '坏日期', dueDate: '2026-02-30' }), /Invalid due date/);
+  await assert.rejects(() => store.apply({ action: 'setDueDate', id: idUnsched, dueDate: '2026-13-01' }), /Invalid due date/);
+
+  // Complete today's item -> todayDoneCount increments
+  clock += 1000;
+  view = await store.apply({ action: 'toggle', id: idToday });
+  assert.equal(view.todayActiveCount, 0);
+  assert.equal(view.todayDoneCount, 1);
+
+  // Midnight rollover without modifying disk: cache MUST recompute today & overdue counts
+  clock = new Date(2026, 11, 4, 0, 5, 0).getTime();
+  view = await store.get();
+  assert.equal(view.today, '2026-12-04');
+  assert.equal(view.overdueCount, 2); // idToday is done so NOT overdue!
+  assert.equal(view.todayActiveCount, 1); // '明天排期' (2026-12-04) is now today!
+
+  // setDueDate & update dueDate
+  view = await store.apply({ action: 'setDueDate', id: idUnsched, dueDate: '2026-12-05' });
+  assert.equal(view.items.find(i => i.id === idUnsched).dueDate, '2026-12-05');
+  assert.equal(view.unscheduledCount, 0);
+  view = await store.apply({ action: 'update', id: idUnsched, dueDate: null });
+  assert.equal(view.items.find(i => i.id === idUnsched).dueDate, null);
+  assert.equal(view.unscheduledCount, 1);
+
+  // sync updates dueDate when provided, preserves when omitted or empty/null, clears on explicit 'none'
+  view = await store.apply({
+    action: 'sync',
+    items: [
+      { title: '未排期任务', dueDate: 'today' },
+      { title: '昨天遗留', note: '补充备注', dueDate: '' }, // empty string -> must preserve 2026-12-02
+      { title: '同步带日期', dueDate: '+2d' },
+    ],
+  });
+  assert.equal(view.items.find(i => i.id === idUnsched).dueDate, '2026-12-04');
+  assert.equal(view.items.find(i => i.id === idOld2).dueDate, '2026-12-02');
+  assert.equal(view.items.find(i => i.title === '同步带日期').dueDate, '2026-12-06');
+  view = await store.apply({
+    action: 'sync',
+    items: [{ title: '同步带日期', dueDate: 'none' }],
+  });
+  assert.equal(view.items.find(i => i.title === '同步带日期').dueDate, null);
+
+  // rescheduleOverdue with subset ids moves only requested overdue item
+  view = await store.apply({ action: 'rescheduleOverdue', targetDate: 'today', ids: [idOld1] });
+  assert.equal(view.items.find(i => i.id === idOld1).dueDate, '2026-12-04');
+  assert.equal(view.items.find(i => i.id === idOld2).dueDate, '2026-12-02');
+  assert.equal(view.overdueCount, 1);
+
+  // rescheduleOverdue without ids moves all remaining overdue items to today
+  view = await store.apply({ action: 'rescheduleOverdue' });
+  assert.equal(view.items.find(i => i.id === idOld2).dueDate, '2026-12-04');
+  assert.equal(view.overdueCount, 0);
 });

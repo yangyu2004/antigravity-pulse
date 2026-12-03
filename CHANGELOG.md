@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 — 2026-12-03
+
+- **右侧共享黑板新增「按日期周视图 + 延期任务加重警示」**：
+  - **顶部 7 天周视图日历条（周一～周日）**：支持上周 / 本周 / 下周切换与一键「回今天」，直接展示每天的待办计数、当日全部清零绿勾（`✓`）以及历史未完成天的红点与红字角标（`1!`）；提供「按天 / 本周 / 未排期 / 全部」四视图快捷切换，默认聚焦今日任务与当日完成进度条（`已完成 X/Y` / `当日已清零 ✓`），每天的活互不堆积。
+  - **延期任务置顶加重标识与一键改期**：所有本地日历日期早于今天的未完成任务（`dueDate < today`，全程严格采用本地自然日与 DST 免疫的整数日差，杜绝 UTC 零点翻天误判）自动置顶在醒目深红边框预警区（`⚠ 已延期 (N)`），卡片配备 4px 红色左竖条、红底微染、粗红 `⚠ 延期 N 天 · MM/DD` 徽章、单条 `↪ 改到今天` 与批量 `↪ 全部改到今天` 按钮；历史未排期任务保持 `schema: 1` 100% 向下兼容，并可通过「未排期」入口一键排到今天。
+  - **后端存储、CLI、总控播报与底栏浮条全链路日期联动**：
+    - `compat/todos.mjs` 新增 `dueDate`、`today`、`overdueCount`、`todayActiveCount`、`todayDoneCount`、`unscheduledCount`、`setDueDate`、`rescheduleOverdue`（支持按 ID 子集原子批量改期）及跨午夜零点自动失效缓存机制；`sync` 对已有项忽略空日期仅在显式 `none`/`clear` 时清空。
+    - `compat/todo-cli.py` 新增 `add --due`、`dispatch --due`、`reschedule <id>|--all-overdue --due` 及 `list --date|--overdue|--week|--unscheduled`，并在 `board` 输出中置顶警示延期任务；`sidecars/panel/conversations.mjs` 在派发简报与总控摘要中自动标注计划日期与延期天数；`compat/inline-widget.cjs` 同步展示延期红标与日期徽章。
+    - 同步更新 `rules/AGENTS.md` 内置规则与三语词条（`zh-CN` / `zh-TW` / `en`），全量通过双主题视觉自检（对比度均达 WCAG AA 4.92:1–8.52:1）与两轮独立代码/界面复审。
+
 ## 0.10.0 — 2026-12-02
 
 - **右侧原生 Tab 升级为「共享任务黑板 + 总控跨对话派发」（零调试端口依赖，客户端自动更新永不消失）**：

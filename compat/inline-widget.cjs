@@ -686,7 +686,10 @@ module.exports = function installAgPulseInlineWidget() {
     .todo-empty{padding:16px 10px;text-align:center;color:var(--pulse-muted);font-size:11px;line-height:1.5;border:1px dashed var(--pulse-separator);border-radius:8px}
     .todo-item{display:flex;align-items:flex-start;gap:7px;padding:6px 7px;border-radius:7px;background:color-mix(in srgb,var(--pulse-control) 55%,transparent);border:1px solid transparent;transition:border-color 120ms ease,background 120ms ease}
     .todo-item:hover{border-color:var(--pulse-separator);background:var(--pulse-control)}
+    .todo-item.overdue{border-color:color-mix(in srgb,var(--pulse-danger,#ef4444) 50%,transparent);background:color-mix(in srgb,var(--pulse-danger,#ef4444) 8%,var(--pulse-control))}
     .todo-item.done{opacity:.68}
+    .todo-chip.has-overdue{color:var(--pulse-danger,#ef4444)!important}
+    .todo-chip.has-overdue strong{color:var(--pulse-danger,#ef4444)!important}
     .todo-check{width:15px;height:15px;margin-top:1px;padding:0;border-radius:4px;border:1.5px solid var(--pulse-muted);background:transparent;display:inline-flex;align-items:center;justify-content:center;flex:none;color:transparent;transition:all 120ms ease}
     .todo-check:hover{border-color:var(--pulse-accent)}
     .todo-item.done .todo-check{border-color:var(--pulse-accent);background:var(--pulse-accent);color:#fff}
@@ -696,6 +699,8 @@ module.exports = function installAgPulseInlineWidget() {
     .todo-item.done .todo-item-title{text-decoration:line-through;color:var(--pulse-muted)}
     .todo-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:9.5px;color:var(--pulse-muted)}
     .todo-badge{padding:0 5px;border-radius:4px;line-height:15px;background:var(--pulse-hover);color:var(--pulse-muted)}
+    .todo-badge.overdue{background:color-mix(in srgb,var(--pulse-danger,#ef4444) 18%,transparent);color:var(--pulse-danger,#ef4444);font-weight:700}
+    .todo-badge.today{background:color-mix(in srgb,var(--pulse-accent) 16%,transparent);color:var(--pulse-accent);font-weight:600}
     .todo-badge.high{background:rgba(245,158,11,0.16);color:#f59e0b;font-weight:600}
     .todo-badge.low{opacity:.75}
     .todo-badge.ai{background:color-mix(in srgb,var(--pulse-accent) 16%,transparent);color:var(--pulse-accent);font-weight:600}
@@ -1100,7 +1105,7 @@ module.exports = function installAgPulseInlineWidget() {
       const startConv=conversationId();
       const aborted=()=>disposed||!editor.isConnected||!btn.isConnected||conversationId()!==startConv;
       const cliPath='~/.gemini/config/plugins/antigravity-pulse/compat/todo-cli.py';
-      const jsonSchema=`'[{"title":"...","group":"...","priority":"high|normal|low","note":"...","done":false}]'`;
+      const jsonSchema=`'[{"title":"...","group":"...","priority":"high|normal|low","dueDate":"YYYY-MM-DD|today","note":"...","done":false}]'`;
       const cmd=`python3 ${cliPath} sync --source ai --json ${jsonSchema}`;
       const prompt=language.language==='en'
         ?`Please organize the actionable follow-up items from this conversation into the global Antigravity Pulse todo list by running \`${cmd}\`, then summarize what was added or updated.`
@@ -1194,19 +1199,33 @@ module.exports = function installAgPulseInlineWidget() {
       return;
     }
     const items=todos.items;
+    const localToday=(()=>{
+      if(typeof todos.today==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(todos.today))return todos.today;
+      const dt=new Date();
+      return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
+    })();
+    const diffDueDays=(fromStr,toStr)=>{
+      const a=String(fromStr||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const b=String(toStr||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if(!a||!b)return 0;
+      return Math.round((Date.UTC(Number(b[1]),Number(b[2])-1,Number(b[3]))-Date.UTC(Number(a[1]),Number(a[2])-1,Number(a[3])))/86400000);
+    };
     const activeCount=Number.isSafeInteger(todos.activeCount)?todos.activeCount:items.filter(i=>!i.done).length;
     const doneCount=Number.isSafeInteger(todos.doneCount)?todos.doneCount:items.filter(i=>i.done).length;
+    const overdueCount=Number.isSafeInteger(todos.overdueCount)?todos.overdueCount:items.filter(i=>!i.done&&i.dueDate&&i.dueDate<localToday).length;
     const aiCount=Number.isSafeInteger(todos.aiCount)?todos.aiCount:items.filter(i=>i.source==='ai').length;
     const groups=Array.isArray(todos.groups)?todos.groups:[...new Set(items.map(i=>i.group).filter(Boolean))];
     const hasHigh=items.some(i=>!i.done&&i.priority==='high');
+    const summaryText=t('todoSummary',{active:activeCount,done:doneCount})+(overdueCount>0?` · ${t('todoOverdueChip',{n:overdueCount})}`:'');
     if(chip){
       hidden(chip,false);
-      text('todo-count',String(activeCount));
-      chip.classList.toggle('has-high',hasHigh);
+      text('todo-count',overdueCount>0?`${activeCount}!`:String(activeCount));
+      chip.classList.toggle('has-overdue',overdueCount>0);
+      chip.classList.toggle('has-high',hasHigh&&overdueCount===0);
       chip.classList.toggle('all-done',activeCount===0);
-      chip.title=t('todoSummary',{active:activeCount,done:doneCount});
+      chip.title=summaryText;
     }
-    text('todo-summary',t('todoSummary',{active:activeCount,done:doneCount}));
+    text('todo-summary',summaryText);
     text('todo-tab-active',t('todoFilterActive',{n:activeCount}));
     text('todo-tab-all',t('todoFilterAll',{n:items.length}));
     text('todo-tab-done',t('todoFilterDone',{n:doneCount}));
@@ -1259,7 +1278,7 @@ module.exports = function installAgPulseInlineWidget() {
     });
     const list=$('todo-list');
     if(!list)return;
-    const sig=JSON.stringify([language.language,todoFilter,todoGroupFilter,todoEditingId,todos.revision,filtered]);
+    const sig=JSON.stringify([language.language,localToday,todoFilter,todoGroupFilter,todoEditingId,todos.revision,filtered]);
     if(!force&&todoLastSig===sig)return;
     todoLastSig=sig;
     if(!filtered.length){
@@ -1284,6 +1303,15 @@ module.exports = function installAgPulseInlineWidget() {
         `</div>`;
       }
       const metaBadges=[];
+      const isOverdue=!item.done&&item.dueDate&&item.dueDate<localToday;
+      if(isOverdue){
+        metaBadges.push(`<span class="todo-badge overdue">⚠ ${escHtml(t('dueOverdueDays',{n:diffDueDays(item.dueDate,localToday)}))}</span>`);
+      }else if(item.dueDate===localToday){
+        metaBadges.push(`<span class="todo-badge today">${escHtml(t('dueToday'))}</span>`);
+      }else if(item.dueDate){
+        const shortDue=item.dueDate.slice(0,4)===localToday.slice(0,4)?item.dueDate.slice(5):item.dueDate;
+        metaBadges.push(`<span class="todo-badge">${escHtml(shortDue)}</span>`);
+      }
       if(!item.done&&item.status&&item.status!=='todo'){
         const stKey={in_progress:'boardStatusInProgress',review:'boardStatusReview',blocked:'boardStatusBlocked'}[item.status];
         if(stKey)metaBadges.push(`<span class="todo-badge${item.status==='blocked'?' high':' ai'}">${escHtml(t(stKey))}</span>`);
@@ -1295,7 +1323,7 @@ module.exports = function installAgPulseInlineWidget() {
       if(item.source==='ai')metaBadges.push(`<span class="todo-badge ai">✦ ${escHtml(t('todoSourceAi'))}</span>`);
       const metaHtml=metaBadges.length?`<div class="todo-meta">${metaBadges.join('')}</div>`:'';
       const noteHtml=item.note?`<div class="todo-note">${escHtml(item.note)}</div>`:'';
-      return `<div class="todo-item${item.done?' done':''}" data-todo-id="${escHtml(item.id)}">`+
+      return `<div class="todo-item${item.done?' done':''}${isOverdue?' overdue':''}" data-todo-id="${escHtml(item.id)}">`+
         `<button type="button" class="todo-check" data-todo-toggle="1" data-todo-id="${escHtml(item.id)}" aria-label="${escHtml(item.done?t('todoMarkOpen'):t('todoMarkDone'))}" aria-pressed="${String(Boolean(item.done))}">${svg('check')}</button>`+
         `<div class="todo-body"><div class="todo-item-title">${escHtml(item.title)}</div>${metaHtml}${noteHtml}</div>`+
         `<div class="todo-item-actions">`+

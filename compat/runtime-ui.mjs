@@ -248,7 +248,7 @@ export class RuntimeUi {
       else if (input.type === 'todos' && this.todos) {
         if (!await this.enabled()) throw Error('Plugin disabled');
         const value = input.input;
-        if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.action !== 'string' || !['list', 'add', 'toggle', 'update', 'delete', 'clearCompleted', 'setPriority', 'setStatus', 'assign', 'setCoordinator', 'report'].includes(value.action)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.action !== 'string' || !['list', 'add', 'toggle', 'update', 'delete', 'clearCompleted', 'setPriority', 'setStatus', 'setDueDate', 'rescheduleOverdue', 'assign', 'setCoordinator', 'report'].includes(value.action)) {
           throw new Error('Invalid todo action');
         }
         result = await this.todos(value);
@@ -260,7 +260,7 @@ export class RuntimeUi {
       if(this.stopping||!await this.owns())return;
       await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + JSON.stringify(result) + ')'), contextId: p.executionContextId });
     } catch (err) {
-      const safeTodoErrors = new Set(['Plugin disabled', 'Invalid todo action', 'Invalid todo request', 'Unsupported todo action', 'Todo title is required', 'Todo list is full', 'Todo ID is required', 'Todo item not found', 'Invalid todo priority update', 'Invalid priority', 'Invalid todo status', 'Invalid conversation ID', 'Report message is required', 'Todos could not be read', 'Todos file is corrupted', 'Invalid todos schema', 'Todos could not be saved', 'Todo lock timed out', 'Sidecar ownership changed']);
+      const safeTodoErrors = new Set(['Plugin disabled', 'Invalid todo action', 'Invalid todo request', 'Unsupported todo action', 'Todo title is required', 'Todo list is full', 'Todo ID is required', 'Todo item not found', 'Invalid todo priority update', 'Invalid priority', 'Invalid todo status', 'Invalid due date', 'Invalid conversation ID', 'Report message is required', 'Todos could not be read', 'Todos file is corrupted', 'Invalid todos schema', 'Todos could not be saved', 'Todo lock timed out', 'Sidecar ownership changed']);
       const failure = input.type === 'preferences'
         ? { error: 'Language preference could not be saved or read' }
         : input.type === 'todos'

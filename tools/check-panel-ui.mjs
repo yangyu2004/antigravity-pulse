@@ -17,10 +17,15 @@ const id='11111111-1111-1111-1111-111111111111';
 const workerId='22222222-2222-2222-2222-222222222222';
 let prefs={language:'en',revision:1},metricsCalls=0,failMetrics=false,rate=38.7;
 const transcriptSample={version:1,status:'ready',complete:true,userTokens:100,assistantTokens:200,toolTokens:50,systemTokens:10,totalTokens:360,matchedSteps:4,compactionMarkers:1,imageSteps:0};
+const fixtureToday='2026-12-03';
 let boardRev=1,boardItems=[],boardEvents=[],boardCoordinator={conversationId:null,title:'',updatedAt:null},dispatchCalls=[];
 const makeBoardTodos=()=>({
- schema:1,revision:boardRev,updatedAt:new Date().toISOString(),coordinator:boardCoordinator,items:boardItems,events:boardEvents,
+ schema:1,revision:boardRev,updatedAt:new Date().toISOString(),today:fixtureToday,coordinator:boardCoordinator,items:boardItems,events:boardEvents,
  activeCount:boardItems.filter(i=>!i.done).length,doneCount:boardItems.filter(i=>i.done).length,aiCount:0,assignedCount:boardItems.filter(i=>!i.done&&i.assigneeConversationId).length,
+ overdueCount:boardItems.filter(i=>!i.done&&i.dueDate&&i.dueDate<fixtureToday).length,
+ todayActiveCount:boardItems.filter(i=>!i.done&&i.dueDate===fixtureToday).length,
+ todayDoneCount:boardItems.filter(i=>i.done&&i.dueDate===fixtureToday).length,
+ unscheduledCount:boardItems.filter(i=>!i.done&&!i.dueDate).length,
  statusCounts:{todo:boardItems.filter(i=>!i.done&&(i.status||'todo')==='todo').length,in_progress:boardItems.filter(i=>!i.done&&i.status==='in_progress').length,review:boardItems.filter(i=>!i.done&&i.status==='review').length,blocked:boardItems.filter(i=>!i.done&&i.status==='blocked').length,done:boardItems.filter(i=>i.done).length},
  groups:[...new Set(boardItems.map(i=>i.group).filter(Boolean))],
 });
@@ -43,7 +48,9 @@ const server=createServer(async(req,res)=>{
   if(path==='/api/todos'){
    boardRev++;
    if(body.action==='setCoordinator'){boardCoordinator={conversationId:body.conversationId,title:body.title||'',updatedAt:new Date().toISOString()};boardEvents.unshift({id:'ev'+boardRev,type:'coordinator',toConversationId:body.conversationId,toTitle:body.title||'',message:'Set coordinator',at:new Date().toISOString()});}
-   else if(body.action==='add'){boardItems.unshift({id:'t'+boardRev,title:body.title,done:false,status:'todo',priority:body.priority||'normal',group:body.group||'',note:'',source:'manual',assigneeConversationId:body.assigneeConversationId||null,assigneeTitle:body.assigneeTitle||'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:null});}
+   else if(body.action==='add'){boardItems.unshift({id:'t'+boardRev,title:body.title,done:false,status:'todo',priority:body.priority||'normal',group:body.group||'',note:'',dueDate:body.dueDate||null,source:'manual',assigneeConversationId:body.assigneeConversationId||null,assigneeTitle:body.assigneeTitle||'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:null});}
+   else if(body.action==='setDueDate'){const it=boardItems.find(x=>x.id===body.id);if(it)it.dueDate=body.dueDate||null;}
+   else if(body.action==='rescheduleOverdue'){const ids=Array.isArray(body.ids)?new Set(body.ids):null;for(const it of boardItems){if(!it.done&&it.dueDate&&it.dueDate<fixtureToday&&(!ids||ids.has(it.id)))it.dueDate=body.targetDate||fixtureToday;}}
    else if(body.action==='assign'){const it=boardItems.find(x=>x.id===body.id);if(it){it.assigneeConversationId=body.assigneeConversationId||null;it.assigneeTitle=body.assigneeTitle||'';}}
    else if(body.action==='setStatus'){const it=boardItems.find(x=>x.id===body.id);if(it){it.status=body.status;it.done=body.status==='done';}}
    res.end(JSON.stringify(makeBoardTodos()));return;
@@ -96,13 +103,25 @@ try{
   await view.locator('#board-assignee-input').selectOption(workerId);
   await view.locator('#board-add-btn').click();
   await view.locator('.board-card-title').filter({hasText:'Check PR66 deployment'}).waitFor();
-  await view.locator('[data-card-action="dispatch"]').click();
+
+  // Exercise Week View + Overdue escalation & 1-click reschedule to today
+  boardRev++;
+  boardItems.unshift({id:'ov1',title:'Overdue audit task',done:false,status:'todo',priority:'high',group:'Ops',note:'',dueDate:'2026-12-01',source:'manual',assigneeConversationId:null,assigneeTitle:'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:null});
+  await view.locator('#refresh-button').click();
+  await view.locator('#board-overdue-box .board-card.is-overdue').waitFor();
+  await view.locator('[data-board-action="reschedule-all-overdue"]').click();
+  await view.locator('#board-overdue-box').waitFor({state:'detached'});
+  await view.locator('#scope-week-btn').click();
+  await view.locator('.day-group-head').first().waitFor();
+  await view.locator('#week-today-btn').click();
+
+  await view.locator('.board-card[data-todo-id^="t"] [data-card-action="dispatch"]').first().click();
   await view.locator('#board-dispatch-instruction').fill('Run dry-run twice');
   await view.locator('[data-card-action="confirm-dispatch"]').click();
   await view.locator('.board-card.status-in_progress').waitFor();
   assert.equal(dispatchCalls.length,1);
   if(mode==='opaque-iframe'){
-   await view.locator('[data-card-action="jump"]').click();
+   await view.locator('.board-card.status-in_progress [data-card-action="jump"]').click();
    assert.deepEqual(await view.locator('html').evaluate(()=>window.__jumped),[workerId]);
   }
   await view.locator('#board-sub-feed').click();

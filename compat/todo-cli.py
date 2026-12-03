@@ -2,7 +2,7 @@
 """Dependency-free CLI for the Antigravity Pulse shared blackboard & todo list."""
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -42,6 +42,7 @@ STATUS_LABELS = {
 }
 PRIORITY_RANK = {'high': 0, 'normal': 1, 'low': 2}
 GUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
+DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$', re.ASCII)
 LS_ADDR_RE = re.compile(r'^(?:http://)?(127\.0\.0\.1|localhost|\[::1\]):(\d+)$', re.I)
 ASCII_TOKEN_RE = re.compile(r'^[\x21-\x7e]+$')
 SAFE_MODEL_RE = re.compile(r'^[a-z0-9._:/-]{1,80}$', re.I)
@@ -89,6 +90,73 @@ def _normalize_conv_id(raw):
     if isinstance(raw, str) and GUID_RE.match(raw.strip()):
         return raw.strip().lower()
     return None
+
+
+_INVALID_DATE = object()
+
+
+def _local_today():
+    return datetime.now().astimezone().date()
+
+
+def _local_today_str():
+    return _local_today().isoformat()
+
+
+def _parse_due_date(raw, today=None):
+    """Returns 'YYYY-MM-DD', None (cleared/empty), or _INVALID_DATE."""
+    if raw is None or raw == '':
+        return None
+    if not isinstance(raw, str):
+        return _INVALID_DATE
+    text = raw.strip().lower()
+    if not text or text in ('none', 'clear'):
+        return None
+    base = today if today is not None else _local_today()
+    if text == 'today':
+        return base.isoformat()
+    if text == 'tomorrow':
+        return (base + timedelta(days=1)).isoformat()
+    rel = re.match(r'^\+(\d{1,3})d$', text)
+    if rel:
+        return (base + timedelta(days=int(rel.group(1)))).isoformat()
+    m = DATE_RE.match(text)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 2000 <= y <= 2100:
+            try:
+                return date(y, mo, d).isoformat()
+            except ValueError:
+                return _INVALID_DATE
+    return _INVALID_DATE
+
+
+def _normalize_due_date(raw, today=None, *, strict=False):
+    parsed = _parse_due_date(raw, today=today)
+    if parsed is _INVALID_DATE:
+        if strict:
+            raise RuntimeError('Invalid due date (use YYYY-MM-DD, today, tomorrow, +Nd, or none)')
+        return None
+    return parsed
+
+
+def _overdue_days(due_str, today=None):
+    if not isinstance(due_str, str) or not DATE_RE.match(due_str):
+        return 0
+    base = today if today is not None else _local_today()
+    try:
+        due_d = date.fromisoformat(due_str)
+    except ValueError:
+        return 0
+    diff = (base - due_d).days
+    return diff if diff > 0 else 0
+
+
+def _week_bounds(anchor=None):
+    base = anchor if anchor is not None else _local_today()
+    monday = base - timedelta(days=base.weekday())
+    sunday = monday + timedelta(days=6)
+    return monday.isoformat(), sunday.isoformat()
 
 
 def _is_pid_alive(pid):
@@ -354,6 +422,7 @@ def _read_doc(path: Path):
             'priority': entry.get('priority') if entry.get('priority') in VALID_PRIORITIES else 'normal',
             'group': _clean_text(entry.get('group', ''), MAX_GROUP_LEN),
             'note': _clean_text(entry.get('note', ''), MAX_NOTE_LEN),
+            'dueDate': _normalize_due_date(entry.get('dueDate')),
             'source': entry.get('source') if entry.get('source') in VALID_SOURCES else 'manual',
             'conversationId': _normalize_conv_id(entry.get('conversationId')),
             'assigneeConversationId': assignee_id,
@@ -535,6 +604,9 @@ def _build_dispatch_brief(item: dict, instruction: str = '', coordinator: dict =
         f"[黑板派发][{item['id']}] {item['title']}",
         f"优先级：{item.get('priority', 'normal')}" + (f" | 分组：{item['group']}" if item.get('group') else ''),
     ]
+    if item.get('dueDate'):
+        ov = 0 if item.get('done') else _overdue_days(item['dueDate'])
+        lines.append(f"计划日期：{item['dueDate']}" + (f"（⚠️ 已延期 {ov} 天）" if ov > 0 else ''))
     if item.get('note'):
         lines.append(f"任务说明：{item['note']}")
     if instruction:
@@ -554,6 +626,8 @@ def _build_dispatch_brief(item: dict, instruction: str = '', coordinator: dict =
 
 def cmd_list(path: Path, args):
     doc = _read_doc(path)
+    today_d = _local_today()
+    today_s = today_d.isoformat()
     items = doc['items']
     if args.done:
         items = [x for x in items if x['done']]
@@ -568,13 +642,38 @@ def cmd_list(path: Path, args):
         if not want:
             raise RuntimeError('Invalid conversation ID')
         items = [x for x in items if x.get('assigneeConversationId') == want]
+    if args.overdue:
+        items = sorted(
+            [x for x in items if not x['done'] and x.get('dueDate') and x['dueDate'] < today_s],
+            key=lambda x: (x['dueDate'], PRIORITY_RANK.get(x.get('priority'), 1), str(x.get('id', ''))),
+        )
+    if args.unscheduled:
+        items = [x for x in items if not x.get('dueDate')]
+    if args.date:
+        target_date = _normalize_due_date(args.date, today=today_d, strict=True)
+        if target_date is None:
+            items = [x for x in items if not x.get('dueDate')]
+        else:
+            items = [x for x in items if x.get('dueDate') == target_date]
+    if args.week:
+        mon_s, sun_s = _week_bounds(today_d)
+        items = [x for x in items if x.get('dueDate') and mon_s <= x['dueDate'] <= sun_s]
+    overdue_count = sum(1 for x in doc['items'] if not x['done'] and x.get('dueDate') and x['dueDate'] < today_s)
+    today_active = sum(1 for x in doc['items'] if not x['done'] and x.get('dueDate') == today_s)
+    today_done = sum(1 for x in doc['items'] if x['done'] and x.get('dueDate') == today_s)
+    unscheduled_count = sum(1 for x in doc['items'] if not x['done'] and not x.get('dueDate'))
     if args.as_json:
         print(json.dumps({
             'file': str(path),
             'revision': doc['revision'],
+            'today': today_s,
             'coordinator': doc['coordinator'],
             'activeCount': sum(1 for x in doc['items'] if not x['done']),
             'doneCount': sum(1 for x in doc['items'] if x['done']),
+            'overdueCount': overdue_count,
+            'todayActiveCount': today_active,
+            'todayDoneCount': today_done,
+            'unscheduledCount': unscheduled_count,
             'items': items,
         }, ensure_ascii=False, indent=2))
         return 0
@@ -583,12 +682,20 @@ def cmd_list(path: Path, args):
         return 0
     for item in items:
         mark = '✓' if item['done'] else '○'
+        due_tag = ''
+        if item.get('dueDate'):
+            if not item['done'] and item['dueDate'] < today_s:
+                due_tag = f"[⚠️延期{_overdue_days(item['dueDate'], today_d)}天/{item['dueDate']}]"
+            elif item['dueDate'] == today_s:
+                due_tag = '[今天]'
+            else:
+                due_tag = f"[{item['dueDate']}]"
         st = f"[{STATUS_LABELS.get(item.get('status', 'todo'), item.get('status', 'todo'))}]" if item.get('status') not in (None, 'todo', 'done') else ''
         prio = '[高]' if item['priority'] == 'high' else ('[低]' if item['priority'] == 'low' else '')
         grp = f"#{item['group']}" if item.get('group') else ''
         who = f"@{item['assigneeTitle'] or item['assigneeConversationId'][:8]}" if item.get('assigneeConversationId') else ''
         src = '[AI]' if item.get('source') == 'ai' else ''
-        meta = ' '.join(p for p in (st, prio, grp, who, src) if p)
+        meta = ' '.join(p for p in (due_tag, st, prio, grp, who, src) if p)
         suffix = f'  ({meta})' if meta else ''
         print(f"{mark} {item['id']}  {item['title']}{suffix}")
     return 0
@@ -596,15 +703,29 @@ def cmd_list(path: Path, args):
 
 def cmd_board(path: Path, args):
     doc = _read_doc(path)
+    today_d = _local_today()
+    today_s = today_d.isoformat()
     items = doc['items'] if args.all else [x for x in doc['items'] if not x['done']]
     counts = {s: sum(1 for x in doc['items'] if x.get('status', 'done' if x['done'] else 'todo') == s) for s in VALID_STATUSES}
+    overdue_items = sorted(
+        [x for x in doc['items'] if not x['done'] and x.get('dueDate') and x['dueDate'] < today_s],
+        key=lambda x: (x['dueDate'], PRIORITY_RANK.get(x.get('priority'), 1), str(x.get('id', ''))),
+    )
+    today_active = sum(1 for x in doc['items'] if not x['done'] and x.get('dueDate') == today_s)
+    today_done = sum(1 for x in doc['items'] if x['done'] and x.get('dueDate') == today_s)
+    unscheduled_count = sum(1 for x in doc['items'] if not x['done'] and not x.get('dueDate'))
     if args.as_json:
         print(json.dumps({
             'file': str(path),
             'revision': doc['revision'],
             'updatedAt': doc['updatedAt'],
+            'today': today_s,
             'coordinator': doc['coordinator'],
             'statusCounts': counts,
+            'overdueCount': len(overdue_items),
+            'todayActiveCount': today_active,
+            'todayDoneCount': today_done,
+            'unscheduledCount': unscheduled_count,
             'items': items,
             'events': doc['events'][:20],
         }, ensure_ascii=False, indent=2))
@@ -613,15 +734,29 @@ def cmd_board(path: Path, args):
     coord_text = f"{coord['title'] or coord['conversationId'][:8]} ({coord['conversationId']})" if coord.get('conversationId') else '未设置'
     print(f"=== Antigravity Pulse 共享黑板 ===")
     print(f"总控对话：{coord_text}")
+    print(f"日程({today_s})：⚠️ 已延期 {len(overdue_items)} · 今日 {today_done}/{today_active + today_done} · 未排期 {unscheduled_count}")
     print(f"统计：待分配 {counts['todo']} · 进行中 {counts['in_progress']} · 待验收 {counts['review']} · 阻塞 {counts['blocked']} · 已完成 {counts['done']}")
     if not items:
         print('当前没有任务。')
     else:
-        for item in items:
+        overdue_ids = {x['id'] for x in overdue_items}
+        if overdue_items:
+            print(f"⚠️ 已延期任务（{len(overdue_items)} 项，请优先处理或改期）：")
+            for item in overdue_items:
+                ov = _overdue_days(item['dueDate'], today_d)
+                st = STATUS_LABELS.get(item.get('status', 'todo'), '待分配')
+                prio = '高优' if item['priority'] == 'high' else ('低优' if item['priority'] == 'low' else '普通')
+                who = f" -> {item['assigneeTitle'] or item['assigneeConversationId'][:8]} ({item['assigneeConversationId'][:8]})" if item.get('assigneeConversationId') else ' -> 未指派'
+                print(f"- [延期{ov}天 · {item['dueDate']}] [{item['id']}] [{st}/{prio}] {item['title']}{who}")
+                if item.get('reports'):
+                    print(f"    最新汇报: {item['reports'][0]['message']}")
+        rest = [x for x in items if x['id'] not in overdue_ids]
+        for item in rest:
             st = STATUS_LABELS.get(item.get('status', 'todo'), '待分配')
             prio = '高优' if item['priority'] == 'high' else ('低优' if item['priority'] == 'low' else '普通')
+            due = f"[今天] " if item.get('dueDate') == today_s else (f"[{item['dueDate']}] " if item.get('dueDate') else '')
             who = f" -> {item['assigneeTitle'] or item['assigneeConversationId'][:8]} ({item['assigneeConversationId'][:8]})" if item.get('assigneeConversationId') else ' -> 未指派'
-            print(f"- [{item['id']}] [{st}/{prio}] {item['title']}{who}")
+            print(f"- {due}[{item['id']}] [{st}/{prio}] {item['title']}{who}")
             if item.get('reports'):
                 latest = item['reports'][0]
                 print(f"    最新汇报: {latest['message']}")
@@ -718,6 +853,7 @@ def cmd_add(path: Path, args):
         raise RuntimeError('Todo title is required')
     group = _clean_text(args.group or '', MAX_GROUP_LEN)
     note = _clean_text(args.note or '', MAX_NOTE_LEN)
+    due_date = _normalize_due_date(args.due, strict=True) if args.due is not None else None
     conv_id = _normalize_conv_id(args.conversation_id) or _normalize_conv_id(os.environ.get('ANTIGRAVITY_CONVERSATION_ID', ''))
     assignee_id = _normalize_conv_id(args.assignee) if args.assignee else None
     if args.assignee and not assignee_id:
@@ -738,6 +874,8 @@ def cmd_add(path: Path, args):
                 existing['group'] = group
             if note:
                 existing['note'] = note
+            if args.due is not None:
+                existing['dueDate'] = due_date
             if assignee_id:
                 same_assignee = existing.get('assigneeConversationId') == assignee_id
                 existing['assigneeConversationId'] = assignee_id
@@ -761,6 +899,7 @@ def cmd_add(path: Path, args):
                 'priority': args.priority or 'normal',
                 'group': group,
                 'note': note,
+                'dueDate': due_date,
                 'source': args.source,
                 'conversationId': conv_id,
                 'assigneeConversationId': assignee_id,
@@ -780,7 +919,57 @@ def cmd_add(path: Path, args):
     if args.as_json:
         print(json.dumps({'action': action, 'item': item}, ensure_ascii=False))
     else:
-        print(f"{'已更新' if action == 'updated' else '已添加'} [{item['id']}] {item['title']}")
+        due_text = f" ({item['dueDate']})" if item.get('dueDate') else ''
+        print(f"{'已更新' if action == 'updated' else '已添加'} [{item['id']}] {item['title']}{due_text}")
+    return 0
+
+
+def cmd_reschedule(path: Path, args):
+    if args.all_overdue and args.id:
+        raise RuntimeError('Pass either a todo <id> or --all-overdue, not both')
+    if not args.all_overdue and not args.id:
+        raise RuntimeError('Pass a todo <id> or --all-overdue')
+    today_d = _local_today()
+    today_s = today_d.isoformat()
+    if args.all_overdue:
+        raw_due = args.due if args.due is not None else 'today'
+        target_date = _normalize_due_date(raw_due, today=today_d, strict=True)
+        if not target_date:
+            raise RuntimeError('Target date for --all-overdue must be a valid date (not none)')
+        moved = []
+        with _file_lock(path):
+            doc = _read_doc(path)
+            now_iso = _now_iso()
+            for item in doc['items']:
+                if item['done'] or not item.get('dueDate') or item['dueDate'] >= today_s:
+                    continue
+                if item['dueDate'] != target_date:
+                    item['dueDate'] = target_date
+                    item['updatedAt'] = now_iso
+                    moved.append(item['id'])
+            if moved:
+                _push_event(doc, now_iso, type='note', message=f'Rescheduled {len(moved)} overdue task(s) to {target_date}')
+                _bump_and_save(path, doc)
+        if args.as_json:
+            print(json.dumps({'rescheduled': len(moved), 'dueDate': target_date, 'ids': moved}, ensure_ascii=False))
+        else:
+            print(f"已将 {len(moved)} 条延期任务改期至 {target_date}。")
+        return 0
+    if args.due is None:
+        raise RuntimeError('Specify --due <YYYY-MM-DD|today|tomorrow|+Nd|none>')
+    due_date = _normalize_due_date(args.due, today=today_d, strict=True)
+    with _file_lock(path):
+        doc = _read_doc(path)
+        item = _find_by_id_or_prefix(doc['items'], args.id)
+        now_iso = _now_iso()
+        if item.get('dueDate') != due_date:
+            item['dueDate'] = due_date
+            item['updatedAt'] = now_iso
+            _bump_and_save(path, doc)
+    if args.as_json:
+        print(json.dumps({'item': item}, ensure_ascii=False))
+    else:
+        print(f"已改期 [{item['id']}] {item['title']} -> {due_date or '未排期'}")
     return 0
 
 
@@ -824,6 +1013,7 @@ def cmd_dispatch(path: Path, args):
         raise RuntimeError('Pass an existing todo <id> or --title "<title>" to create and dispatch')
 
     # Validate all target/model/endpoint arguments BEFORE creating any todo on disk.
+    due_date = _normalize_due_date(args.due, strict=True) if args.due is not None else None
     target_id = None
     new_title = ''
     model = (args.model or 'flash').strip()
@@ -848,7 +1038,14 @@ def cmd_dispatch(path: Path, args):
         doc = _read_doc(path)
         coordinator = doc['coordinator']
         if args.id:
-            item = dict(_find_by_id_or_prefix(doc['items'], args.id))
+            found = _find_by_id_or_prefix(doc['items'], args.id)
+            item = dict(found)
+            if args.due is not None:
+                item['dueDate'] = due_date
+                if not args.dry_run and found.get('dueDate') != due_date:
+                    found['dueDate'] = due_date
+                    found['updatedAt'] = _now_iso()
+                    _bump_and_save(path, doc)
         else:
             title = _clean_text(args.title or '', MAX_TITLE_LEN)
             if not title:
@@ -864,6 +1061,7 @@ def cmd_dispatch(path: Path, args):
                 'priority': args.priority or 'normal',
                 'group': _clean_text(args.group or '', MAX_GROUP_LEN),
                 'note': _clean_text(args.note or '', MAX_NOTE_LEN),
+                'dueDate': due_date,
                 'source': 'ai',
                 'conversationId': from_conv,
                 'assigneeConversationId': None,
@@ -1060,6 +1258,11 @@ def cmd_sync(path: Path, args):
                 if n and existing['note'] != n:
                     existing['note'] = n
                     item_changed = True
+                if 'dueDate' in raw and raw.get('dueDate') not in (None, ''):
+                    parsed_due = _parse_due_date(raw.get('dueDate'))
+                    if parsed_due is not _INVALID_DATE and existing.get('dueDate') != parsed_due:
+                        existing['dueDate'] = parsed_due
+                        item_changed = True
                 aid = _normalize_conv_id(raw.get('assigneeConversationId'))
                 if aid and existing.get('assigneeConversationId') != aid:
                     existing['assigneeConversationId'] = aid
@@ -1088,6 +1291,8 @@ def cmd_sync(path: Path, args):
                 status = 'done' if want_done else (raw_status or 'todo')
                 aid = _normalize_conv_id(raw.get('assigneeConversationId'))
                 at = _clean_text(raw.get('assigneeTitle', ''), MAX_ASSIGNEE_TITLE_LEN) if aid else ''
+                parsed_due = _parse_due_date(raw.get('dueDate')) if 'dueDate' in raw else None
+                due_val = None if parsed_due is _INVALID_DATE else parsed_due
                 new_item = {
                     'id': uuid.uuid4().hex[:8],
                     'title': title,
@@ -1096,6 +1301,7 @@ def cmd_sync(path: Path, args):
                     'priority': raw.get('priority') if raw.get('priority') in VALID_PRIORITIES else 'normal',
                     'group': _clean_text(raw.get('group', ''), MAX_GROUP_LEN),
                     'note': _clean_text(raw.get('note', ''), MAX_NOTE_LEN),
+                    'dueDate': due_val,
                     'source': raw.get('source') if raw.get('source') in VALID_SOURCES else args.source,
                     'conversationId': _normalize_conv_id(raw.get('conversationId')) or default_conv,
                     'assigneeConversationId': aid,
@@ -1177,6 +1383,10 @@ def build_parser(prog='todo-cli.py'):
     p_list.add_argument('--group', help='Filter by group name')
     p_list.add_argument('--status', choices=VALID_STATUSES, help='Filter by blackboard status')
     p_list.add_argument('--assignee', help='Filter by assigned conversation GUID')
+    p_list.add_argument('--date', default='', help='Filter by due date (YYYY-MM-DD, today, tomorrow, +Nd, or none)')
+    p_list.add_argument('--overdue', action='store_true', help='Show only overdue active todos')
+    p_list.add_argument('--unscheduled', action='store_true', help='Show only todos without a due date')
+    p_list.add_argument('--week', action='store_true', help='Show only todos scheduled in the current Mon-Sun week')
     p_list.add_argument('--json', dest='as_json', action='store_true')
 
     p_board = sub.add_parser('board', help='Show shared blackboard overview (coordinator, statuses, items, events)')
@@ -1202,6 +1412,7 @@ def build_parser(prog='todo-cli.py'):
     p_add.add_argument('--priority', choices=VALID_PRIORITIES, default=None)
     p_add.add_argument('--status', choices=VALID_STATUSES, default=None)
     p_add.add_argument('--note', default='', help='Optional short note')
+    p_add.add_argument('--due', default=None, help='Optional due date (YYYY-MM-DD, today, tomorrow, +Nd, or none)')
     p_add.add_argument('--source', choices=VALID_SOURCES, default='manual')
     p_add.add_argument('--conversation-id', default='', help='Optional source conversation GUID')
     p_add.add_argument('--assignee', default='', help='Optional assigned conversation GUID')
@@ -1223,6 +1434,7 @@ def build_parser(prog='todo-cli.py'):
     p_dispatch.add_argument('--group', default='')
     p_dispatch.add_argument('--priority', choices=VALID_PRIORITIES, default='normal')
     p_dispatch.add_argument('--note', default='')
+    p_dispatch.add_argument('--due', default=None, help='Optional due date (YYYY-MM-DD, today, tomorrow, +Nd, or none)')
     p_dispatch.add_argument('--to', default='', help='Existing target conversation GUID')
     p_dispatch.add_argument('--assignee-title', default='')
     p_dispatch.add_argument('--new-title', default='', help='Create a new dedicated conversation with this title')
@@ -1253,6 +1465,12 @@ def build_parser(prog='todo-cli.py'):
         p.add_argument('id', help='Todo ID or unique prefix')
         p.add_argument('--json', dest='as_json', action='store_true')
 
+    p_resched = sub.add_parser('reschedule', help='Set, clear, or roll over due dates')
+    p_resched.add_argument('id', nargs='?', default='', help='Todo ID or unique prefix (omit with --all-overdue)')
+    p_resched.add_argument('--due', default=None, help='Target date: YYYY-MM-DD, today, tomorrow, +Nd, or none')
+    p_resched.add_argument('--all-overdue', action='store_true', help='Reschedule all overdue active todos (defaults to today)')
+    p_resched.add_argument('--json', dest='as_json', action='store_true')
+
     p_clear = sub.add_parser('clear-done', help='Remove all completed todos')
     p_clear.add_argument('--json', dest='as_json', action='store_true')
     return parser
@@ -1272,6 +1490,8 @@ def main(argv=None, prog='todo-cli.py'):
             return cmd_coordinator(path, args)
         if args.todo_action == 'add':
             return cmd_add(path, args)
+        if args.todo_action == 'reschedule':
+            return cmd_reschedule(path, args)
         if args.todo_action == 'assign':
             return cmd_assign(path, args)
         if args.todo_action == 'dispatch':

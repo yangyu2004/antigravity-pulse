@@ -29,6 +29,7 @@ const SAFE_ERROR_MESSAGES = new Set([
   'Invalid todo priority update',
   'Invalid priority',
   'Invalid todo status',
+  'Invalid due date',
   'Invalid conversation ID',
   'Report message is required',
   'Invalid sync batch',
@@ -46,6 +47,7 @@ export function safeTodoErrorMessage(err) {
 }
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const VALID_PRIORITIES = new Set(['high', 'normal', 'low']);
 const VALID_SOURCES = new Set(['manual', 'ai']);
 export const VALID_TODO_STATUSES = new Set(['todo', 'in_progress', 'review', 'blocked', 'done']);
@@ -61,6 +63,8 @@ export const VALID_TODO_ACTIONS = new Set([
   'clearCompleted',
   'setPriority',
   'setStatus',
+  'setDueDate',
+  'rescheduleOverdue',
   'assign',
   'recordDispatch',
   'report',
@@ -102,6 +106,53 @@ function normalizeStatus(raw, fallback = 'todo') {
 
 function normalizeConversationId(raw) {
   return typeof raw === 'string' && GUID_RE.test(raw.trim()) ? raw.trim().toLowerCase() : null;
+}
+
+export function localDateString(nowMs = Date.now()) {
+  const dt = new Date(nowMs);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function normalizeDueDate(raw, nowMs = Date.now()) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'none' || trimmed === 'clear') return null;
+  if (trimmed === 'today') return localDateString(nowMs);
+  if (trimmed === 'tomorrow') {
+    const dt = new Date(nowMs);
+    dt.setDate(dt.getDate() + 1);
+    return localDateString(dt.getTime());
+  }
+  const rel = trimmed.match(/^\+(\d{1,3})d$/);
+  if (rel) {
+    const dt = new Date(nowMs);
+    dt.setDate(dt.getDate() + Number(rel[1]));
+    return localDateString(dt.getTime());
+  }
+  const m = trimmed.match(DATE_RE);
+  if (!m) return undefined;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return undefined;
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return undefined;
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+export function diffCalendarDays(fromDate, toDate) {
+  const a = typeof fromDate === 'string' ? fromDate.match(DATE_RE) : null;
+  const b = typeof toDate === 'string' ? toDate.match(DATE_RE) : null;
+  if (!a || !b) return null;
+  const ay = Number(a[1]), am = Number(a[2]), ad = Number(a[3]);
+  const by = Number(b[1]), bm = Number(b[2]), bd = Number(b[3]);
+  const dtA = new Date(Date.UTC(ay, am - 1, ad));
+  const dtB = new Date(Date.UTC(by, bm - 1, bd));
+  if (dtA.getUTCFullYear() !== ay || dtA.getUTCMonth() !== am - 1 || dtA.getUTCDate() !== ad) return null;
+  if (dtB.getUTCFullYear() !== by || dtB.getUTCMonth() !== bm - 1 || dtB.getUTCDate() !== bd) return null;
+  return Math.round((dtB.getTime() - dtA.getTime()) / 86400000);
 }
 
 function normalizeIso(raw, fallback) {
@@ -161,7 +212,7 @@ function sanitizeEvent(raw, nowIso) {
   };
 }
 
-function sanitizeStoredItem(raw, nowIso) {
+function sanitizeStoredItem(raw, nowIso, nowMs = Date.now()) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const title = cleanText(raw.title, MAX_TITLE_LEN);
   if (!title) return null;
@@ -176,6 +227,8 @@ function sanitizeStoredItem(raw, nowIso) {
   const completedAt = done ? normalizeIso(raw.completedAt, updatedAt) : null;
   const assigneeConversationId = normalizeConversationId(raw.assigneeConversationId);
   const assigneeTitle = assigneeConversationId ? cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
+  const parsedDue = normalizeDueDate(raw.dueDate, nowMs);
+  const dueDate = parsedDue === undefined ? null : parsedDue;
   const dispatchedAt = normalizeIso(raw.dispatchedAt, null);
   const dispatchCount = Number.isSafeInteger(raw.dispatchCount) && raw.dispatchCount >= 0 ? raw.dispatchCount : 0;
   const reports = [];
@@ -194,6 +247,7 @@ function sanitizeStoredItem(raw, nowIso) {
     priority: normalizePriority(raw.priority),
     group: cleanText(raw.group, MAX_GROUP_LEN),
     note: cleanText(raw.note, MAX_NOTE_LEN),
+    dueDate,
     source: normalizeSource(raw.source),
     conversationId: normalizeConversationId(raw.conversationId),
     assigneeConversationId,
@@ -230,21 +284,31 @@ function pushEvent(doc, nowIso, event) {
   if (doc.events.length > MAX_EVENTS) doc.events.length = MAX_EVENTS;
 }
 
-function buildView(doc) {
+function buildView(doc, nowMs = Date.now()) {
+  const today = localDateString(nowMs);
   const items = sortItems(doc.items || []);
   let activeCount = 0;
   let doneCount = 0;
   let aiCount = 0;
   let assignedCount = 0;
+  let overdueCount = 0;
+  let todayActiveCount = 0;
+  let todayDoneCount = 0;
+  let unscheduledCount = 0;
   const statusCounts = { todo: 0, in_progress: 0, review: 0, blocked: 0, done: 0 };
   const groupCounts = new Map();
   for (const item of items) {
     const st = item.done ? 'done' : normalizeStatus(item.status, 'todo');
     statusCounts[st] = (statusCounts[st] || 0) + 1;
-    if (item.done) doneCount++;
-    else {
+    if (item.done) {
+      doneCount++;
+      if (item.dueDate === today) todayDoneCount++;
+    } else {
       activeCount++;
       if (item.assigneeConversationId) assignedCount++;
+      if (!item.dueDate) unscheduledCount++;
+      else if (item.dueDate < today) overdueCount++;
+      else if (item.dueDate === today) todayActiveCount++;
     }
     if (item.source === 'ai') aiCount++;
     if (item.group) {
@@ -258,6 +322,7 @@ function buildView(doc) {
     schema: SCHEMA_VERSION,
     revision: doc.revision,
     updatedAt: doc.updatedAt,
+    today,
     coordinator: sanitizeCoordinator(doc.coordinator),
     items,
     events: Array.isArray(doc.events) ? doc.events.slice(0, MAX_EVENTS) : [],
@@ -265,6 +330,10 @@ function buildView(doc) {
     doneCount,
     aiCount,
     assignedCount,
+    overdueCount,
+    todayActiveCount,
+    todayDoneCount,
+    unscheduledCount,
     statusCounts,
     groups,
   };
@@ -314,11 +383,12 @@ export class TodoStore {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.schema !== SCHEMA_VERSION || !Array.isArray(parsed.items)) {
       throw new Error('Invalid todos schema');
     }
-    const nowIso = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
     const seenIds = new Set();
     const items = [];
     for (const entry of parsed.items) {
-      const clean = sanitizeStoredItem(entry, nowIso);
+      const clean = sanitizeStoredItem(entry, nowIso, nowMs);
       if (!clean) continue;
       if (seenIds.has(clean.id)) clean.id = randomUUID().slice(0, 8);
       seenIds.add(clean.id);
@@ -345,12 +415,14 @@ export class TodoStore {
 
   async get() {
     await this.queue;
+    const nowMs = this.now();
+    const today = localDateString(nowMs);
     let st = null;
     try {
       st = await stat(this.file);
     } catch (err) {
       if (err?.code === 'ENOENT') {
-        const empty = buildView(this._emptyDoc());
+        const empty = buildView(this._emptyDoc(), nowMs);
         this._cache = empty;
         this._cacheStat = null;
         return empty;
@@ -360,6 +432,7 @@ export class TodoStore {
     if (
       this._cache &&
       this._cacheStat &&
+      this._cache.today === today &&
       this._cacheStat.mtimeMs === st.mtimeMs &&
       this._cacheStat.size === st.size &&
       this._cacheStat.ino === st.ino
@@ -367,7 +440,7 @@ export class TodoStore {
       return this._cache;
     }
     const doc = await this._readDiskFresh();
-    const view = buildView(doc);
+    const view = buildView(doc, this.now());
     this._cache = view;
     this._cacheStat = { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino };
     return view;
@@ -378,7 +451,7 @@ export class TodoStore {
       return await this.get();
     } catch (err) {
       return {
-        ...buildView(this._emptyDoc()),
+        ...buildView(this._emptyDoc(), this.now()),
         error: err?.message || 'Todos could not be read',
       };
     }
@@ -506,14 +579,14 @@ export class TodoStore {
       const doc = await this._readDiskFresh();
       const nowMs = this.now();
       const nowIso = new Date(nowMs).toISOString();
-      const changed = mutator(doc, nowIso);
+      const changed = mutator(doc, nowIso, nowMs);
       if (changed) {
         doc.revision = Math.max(nowMs, (doc.revision || 0) + 1);
         doc.updatedAt = nowIso;
         doc.items = sortItems(doc.items);
         await this._writeAtomic(doc);
       }
-      const view = buildView(doc);
+      const view = buildView(doc, nowMs);
       this._cache = view;
       return view;
     }));
@@ -557,6 +630,8 @@ export class TodoStore {
       const priority = normalizePriority(input.priority);
       const group = cleanText(input.group, MAX_GROUP_LEN);
       const note = cleanText(input.note, MAX_NOTE_LEN);
+      const hasDueDate = Object.hasOwn(input, 'dueDate');
+      if (hasDueDate && normalizeDueDate(input.dueDate, this.now()) === undefined) throw new Error('Invalid due date');
       const source = normalizeSource(input.source);
       const conversationId = normalizeConversationId(input.conversationId);
       const rawAssignee = input.assigneeConversationId;
@@ -568,8 +643,10 @@ export class TodoStore {
         ? (VALID_TODO_STATUSES.has(input.status) ? input.status : (() => { throw new Error('Invalid todo status'); })())
         : 'todo';
       const done = status === 'done';
-      return this._mutate((doc, nowIso) => {
+      return this._mutate((doc, nowIso, nowMs) => {
         if (doc.items.length >= MAX_ITEMS) throw new Error('Todo list is full');
+        const dueDate = hasDueDate ? normalizeDueDate(input.dueDate, nowMs) : null;
+        if (dueDate === undefined) throw new Error('Invalid due date');
         const id = randomUUID().slice(0, 8);
         doc.items.unshift({
           id,
@@ -579,6 +656,7 @@ export class TodoStore {
           priority,
           group,
           note,
+          dueDate,
           source,
           conversationId,
           assigneeConversationId,
@@ -802,10 +880,55 @@ export class TodoStore {
       });
     }
 
+    if (action === 'setDueDate') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      if (normalizeDueDate(input.dueDate, this.now()) === undefined) throw new Error('Invalid due date');
+      return this._mutate((doc, nowIso, nowMs) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        const dueDate = normalizeDueDate(input.dueDate, nowMs);
+        if (dueDate === undefined) throw new Error('Invalid due date');
+        if (item.dueDate === dueDate) return false;
+        item.dueDate = dueDate;
+        item.updatedAt = nowIso;
+        return true;
+      });
+    }
+
+    if (action === 'rescheduleOverdue') {
+      const hasTarget = Object.hasOwn(input, 'targetDate') && input.targetDate !== undefined && input.targetDate !== '';
+      if (hasTarget && !normalizeDueDate(input.targetDate, this.now())) throw new Error('Invalid due date');
+      const idFilter = Array.isArray(input.ids)
+        ? new Set(input.ids.filter(v => typeof v === 'string').map(v => v.trim()).filter(Boolean))
+        : null;
+      return this._mutate((doc, nowIso, nowMs) => {
+        const today = localDateString(nowMs);
+        const targetDate = hasTarget ? normalizeDueDate(input.targetDate, nowMs) : today;
+        if (!targetDate) throw new Error('Invalid due date');
+        let moved = 0;
+        for (const item of doc.items) {
+          if (item.done || !item.dueDate || item.dueDate >= today) continue;
+          if (idFilter && !idFilter.has(item.id)) continue;
+          if (item.dueDate !== targetDate) {
+            item.dueDate = targetDate;
+            item.updatedAt = nowIso;
+            moved++;
+          }
+        }
+        if (moved === 0) return false;
+        pushEvent(doc, nowIso, {
+          type: 'note',
+          message: `Rescheduled ${moved} overdue task(s) to ${targetDate}`,
+        });
+        return true;
+      });
+    }
+
     if (action === 'update') {
       const id = typeof input.id === 'string' ? input.id.trim() : '';
       if (!id) throw new Error('Todo ID is required');
-      return this._mutate((doc, nowIso) => {
+      return this._mutate((doc, nowIso, nowMs) => {
         const item = doc.items.find(entry => entry.id === id);
         if (!item) throw new Error('Todo item not found');
         let changed = false;
@@ -821,6 +944,11 @@ export class TodoStore {
         if (Object.hasOwn(input, 'note')) {
           const note = cleanText(input.note, MAX_NOTE_LEN);
           if (item.note !== note) { item.note = note; changed = true; }
+        }
+        if (Object.hasOwn(input, 'dueDate')) {
+          const nextDue = normalizeDueDate(input.dueDate, nowMs);
+          if (nextDue === undefined) throw new Error('Invalid due date');
+          if (item.dueDate !== nextDue) { item.dueDate = nextDue; changed = true; }
         }
         if (Object.hasOwn(input, 'priority')) {
           if (typeof input.priority !== 'string' || !VALID_PRIORITIES.has(input.priority)) {
@@ -892,7 +1020,7 @@ export class TodoStore {
       }
       const defaultSource = normalizeSource(input.source, 'ai');
       const defaultConv = normalizeConversationId(input.conversationId);
-      return this._mutate((doc, nowIso) => {
+      return this._mutate((doc, nowIso, nowMs) => {
         let changed = false;
         for (const raw of input.items) {
           if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
@@ -915,6 +1043,10 @@ export class TodoStore {
             if (Object.hasOwn(raw, 'note')) {
               const n = cleanText(raw.note, MAX_NOTE_LEN);
               if (n && existing.note !== n) { existing.note = n; itemChanged = true; }
+            }
+            if (Object.hasOwn(raw, 'dueDate') && raw.dueDate !== null && raw.dueDate !== '') {
+              const d = normalizeDueDate(raw.dueDate, nowMs);
+              if (d !== undefined && existing.dueDate !== d) { existing.dueDate = d; itemChanged = true; }
             }
             if (Object.hasOwn(raw, 'assigneeConversationId')) {
               const aid = normalizeConversationId(raw.assigneeConversationId);
@@ -944,6 +1076,8 @@ export class TodoStore {
             const status = wantDone ? 'done' : (rawStatus || 'todo');
             const assigneeConversationId = normalizeConversationId(raw.assigneeConversationId);
             const assigneeTitle = assigneeConversationId ? cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
+            const parsedDue = Object.hasOwn(raw, 'dueDate') ? normalizeDueDate(raw.dueDate, nowMs) : null;
+            const dueDate = parsedDue === undefined ? null : parsedDue;
             doc.items.unshift({
               id: randomUUID().slice(0, 8),
               title,
@@ -952,6 +1086,7 @@ export class TodoStore {
               priority: normalizePriority(raw.priority),
               group: cleanText(raw.group, MAX_GROUP_LEN),
               note: cleanText(raw.note, MAX_NOTE_LEN),
+              dueDate,
               source: normalizeSource(raw.source, defaultSource),
               conversationId: normalizeConversationId(raw.conversationId) || defaultConv,
               assigneeConversationId,
