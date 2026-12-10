@@ -105,8 +105,10 @@ let conversationsAvailable = false;
 let boardSub = 'tasks'; // 'tasks' | 'feed'
 let statusFilter = 'open'; // 'open' | 'todo' | 'in_progress' | 'review' | 'blocked' | 'done'
 let groupFilter = 'all'; // 'all' | 'group:<name>'
+let searchQuery = '';
 let lastSeenToday = localTodayStr();
-let dateScope = 'day'; // 'day' | 'week' | 'unscheduled' | 'all'
+const savedScope = localGet('ag-pulse-board-scope');
+let dateScope = ['day','week','unscheduled','all'].includes(savedScope) ? savedScope : 'day';
 let selectedDate = lastSeenToday;
 let weekMonday = mondayOfWeek(lastSeenToday);
 let composeDueTouched = false;
@@ -121,6 +123,7 @@ let boardBannerTimer = null;
 let lastBoardSig = '';
 let lastWeekSig = '';
 let lastFeedSig = '';
+let lastHostTabTitle = undefined;
 
 const preferenceRequest=async(input)=>{
   const response=await transport()('/api/preferences',input?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)}:{cache:'no-store'});
@@ -234,7 +237,7 @@ function localize(){
   for(const e of document.querySelectorAll('[data-i18n-placeholder]')){const value=t(e.dataset.i18nPlaceholder);if(e.placeholder!==value)e.placeholder=value;}
   languagePicker?.update();$('language-toggle').dataset.saveFailed=String(preferences.error);if(preferences.error)$('language-toggle').title+=' · '+t('languageSaveFailed');
   syncDraftPriorityButton();
-  lastBoardSig='';lastWeekSig='';lastFeedSig='';
+  lastBoardSig='';lastWeekSig='';lastFeedSig='';lastHostTabTitle=undefined;
   if($('board-assignee-input'))$('board-assignee-input').dataset.sig='';
   if($('coord-select'))$('coord-select').dataset.sig='';
 }
@@ -395,11 +398,42 @@ async function runTodoMutation(payload){
   }
 }
 
+const COORD_TITLE_RE=/【总控】|\bcoordinator\b|^总控[:：\s]|总控$/i;
+function prioritizedConversations(){
+  return [...conversations].sort((a,b)=>{
+    const ca=COORD_TITLE_RE.test(a.title||'')?1:0,cb=COORD_TITLE_RE.test(b.title||'')?1:0;
+    if(ca!==cb)return cb-ca;
+    const ra=(a.running?2:0)+(a.pinned?1:0),rb=(b.running?2:0)+(b.pinned?1:0);
+    if(ra!==rb)return rb-ra;
+    return 0;
+  });
+}
+
+function findSuggestedCoordinator(currentCoordId){
+  const candidates=conversations.filter(c=>COORD_TITLE_RE.test(c.title||''));
+  if(!candidates.length)return null;
+  candidates.sort((a,b)=>{
+    const da=(a.title||'').match(/20\d{6}/)?.[0]||'',db=(b.title||'').match(/20\d{6}/)?.[0]||'';
+    if(da!==db)return db.localeCompare(da);
+    return (Date.parse(b.updateTime||'')||0)-(Date.parse(a.updateTime||'')||0);
+  });
+  const best=candidates[0];
+  if(!best||best.id===currentCoordId)return null;
+  if(currentCoordId){
+    const cur=conversations.find(c=>c.id===currentCoordId);
+    const bestDate=(best.title||'').match(/20\d{6}/)?.[0]||'';
+    const curDate=(cur?.title||boardTodos?.coordinator?.title||'').match(/20\d{6}/)?.[0]||'';
+    if(curDate&&bestDate&&bestDate<=curDate)return null;
+    if(!curDate&&bestDate&&bestDate<effectiveToday().replaceAll('-',''))return null;
+  }
+  return best;
+}
+
 function buildConversationOptionHtml(selectedId, includeNewOption){
   const opts=[`<option value="">${escHtml(t('boardAssignUnassigned'))}</option>`];
   const seen=new Set();
   const runSuffix=` [${t('boardConvRunning')}]`;
-  for(const conv of conversations){
+  for(const conv of prioritizedConversations()){
     seen.add(conv.id);
     const label=`${conv.title||conv.id.slice(0,8)}${conv.running?runSuffix:''}`;
     opts.push(`<option value="${escHtml(conv.id)}"${selectedId===conv.id?' selected':''}>${escHtml(label)}</option>`);
@@ -414,7 +448,7 @@ function buildConversationOptionHtml(selectedId, includeNewOption){
 }
 
 function syncStaticConvSelects(){
-  const convSig=`${language.language}|${conversations.map(c=>`${c.id}:${c.running?1:0}:${c.title}`).join('|')}`;
+  const convSig=`${language.language}|${conversations.map(c=>`${c.id}:${c.running?1:0}:${c.pinned?1:0}:${c.title}`).join('|')}`;
   const assigneeSel=$('board-assignee-input');
   if(assigneeSel&&document.activeElement!==assigneeSel&&assigneeSel.dataset.sig!==convSig){
     const prev=assigneeSel.value;
@@ -429,7 +463,7 @@ function syncStaticConvSelects(){
     const runSuffix=` [${t('boardConvRunning')}]`;
     const opts=[`<option value="">${escHtml(t('boardCoordinatorUnset'))}</option>`];
     const seen=new Set();
-    for(const conv of conversations){
+    for(const conv of prioritizedConversations()){
       seen.add(conv.id);
       const label=`${conv.title||conv.id.slice(0,8)}${conv.running?runSuffix:''}`;
       opts.push(`<option value="${escHtml(conv.id)}"${coordId===conv.id?' selected':''}>${escHtml(label)}</option>`);
@@ -450,20 +484,56 @@ function renderCoordinatorBar(){
   const curId=currentConvId();
   const titleBtn=$('coord-title-btn');
   const dot=$('coord-dot');
+  const suggestBtn=$('coord-suggest-btn');
+  const suggested=findSuggestedCoordinator(coord.conversationId);
+  if(suggestBtn){
+    if(suggested){
+      const shortLabel=Array.from(suggested.title||suggested.id.slice(0,8)).slice(0,16).join('');
+      suggestBtn.textContent=`⚡ ${t('coordSwitchSuggested',{title:shortLabel})}`;
+      suggestBtn.title=suggested.title||suggested.id;
+      suggestBtn.dataset.convId=suggested.id;
+      suggestBtn.dataset.convTitle=suggested.title||'';
+      suggestBtn.hidden=false;
+    }else{
+      suggestBtn.hidden=true;
+      delete suggestBtn.dataset.convId;
+      delete suggestBtn.dataset.convTitle;
+    }
+  }
   if(coord.conversationId){
     const displayTitle=liveCoord?.title||coord.title||coord.conversationId.slice(0,8);
     if(titleBtn){titleBtn.textContent=displayTitle;titleBtn.title=`${displayTitle} (${coord.conversationId})`;titleBtn.dataset.convId=coord.conversationId;}
     if(dot)dot.className=`conv-dot ${liveCoord?.running?'running':'idle'}`;
     hidden('coord-jump-btn',false);
     hidden('coord-digest-btn',false);
-    hidden('coord-pin-btn',!curId||curId===coord.conversationId);
+    hidden('coord-pin-btn',!curId||curId===coord.conversationId||Boolean(suggested&&suggested.id===curId));
   }else{
     if(titleBtn){titleBtn.textContent=t('boardCoordinatorUnset');titleBtn.title='';delete titleBtn.dataset.convId;}
     if(dot)dot.className='conv-dot idle';
     hidden('coord-jump-btn',true);
     hidden('coord-digest-btn',true);
-    hidden('coord-pin-btn',!curId);
+    hidden('coord-pin-btn',!curId||Boolean(suggested&&suggested.id===curId));
   }
+}
+
+function syncHostTabTitle(items,today,openTotal){
+  if(typeof host?.ui?.setTabTitle!=='function')return;
+  let overdueCount=0,todayActive=0,todayDone=0;
+  for(const it of items){
+    if(it.done){if(it.dueDate===today)todayDone++;}
+    else if(it.dueDate&&it.dueDate<today)overdueCount++;
+    else if(it.dueDate===today)todayActive++;
+  }
+  const nextTitle=overdueCount>0
+    ?t('tabTitleOverdue',{n:overdueCount})
+    :(todayActive>0
+      ?t('tabTitleToday',{n:todayActive})
+      :(todayDone>0
+        ?t('tabTitleAllClear')
+        :(openTotal>0?`Pulse (${openTotal})`:null)));
+  if(nextTitle===lastHostTabTitle)return;
+  lastHostTabTitle=nextTitle;
+  try{host.ui.setTabTitle(nextTitle);}catch{}
 }
 
 function syncComposeDueInput(today){
@@ -561,6 +631,7 @@ function renderCardHtml(item,ctx){
     badges.push(`<button type="button" class="badge-action-btn" data-card-action="move-today">↪ ${escHtml(t('overdueMoveToday'))}</button>`);
   }else if(item.dueDate===today){
     badges.push(`<span class="meta-tag due-today">${escHtml(t('dueToday'))}</span>`);
+    if(!item.done)badges.push(`<button type="button" class="badge-action-btn tomorrow" data-card-action="move-tomorrow">↪ ${escHtml(t('moveTomorrow'))}</button>`);
   }else if(item.dueDate===tomorrow){
     badges.push(`<span class="meta-tag due-soon">${escHtml(t('dueTomorrow'))}</span>`);
   }else if(item.dueDate){
@@ -580,10 +651,12 @@ function renderCardHtml(item,ctx){
       <div class="board-drawer-row"><input type="text" id="board-edit-title" maxlength="140" value="${escHtml(item.title)}"></div>
       <div class="board-drawer-row">
         <input type="date" id="board-edit-due" value="${escHtml(item.dueDate||'')}" aria-label="${escHtml(t('dueDateLabel'))}">
+        <button type="button" class="pill-btn subtle" data-card-action="set-edit-today">${escHtml(t('dueToday'))}</button>
+        <button type="button" class="pill-btn subtle" data-card-action="set-edit-tomorrow">${escHtml(t('dueTomorrow'))}</button>
         <button type="button" class="pill-btn subtle" data-card-action="clear-edit-due">${escHtml(t('dueClearBtn'))}</button>
-        <input type="text" id="board-edit-group" maxlength="24" list="board-group-list" value="${escHtml(item.group||'')}" placeholder="${escHtml(t('todoGroupPlaceholder'))}">
       </div>
       <div class="board-drawer-row">
+        <input type="text" id="board-edit-group" maxlength="24" list="board-group-list" value="${escHtml(item.group||'')}" placeholder="${escHtml(t('todoGroupPlaceholder'))}">
         <input type="text" id="board-edit-note" maxlength="240" value="${escHtml(item.note||'')}" placeholder="${escHtml(t('todoNotePlaceholder'))}">
       </div>
       <div class="board-drawer-row">
@@ -705,12 +778,15 @@ function renderBoard(force=false){
     done:items.filter(i=>i.done).length,
   };
   const openTotal=(counts.todo||0)+(counts.in_progress||0)+(counts.review||0)+(counts.blocked||0);
+  syncHostTabTitle(items,today,openTotal);
 
   text('board-sub-tasks',t('boardTasksTab',{n:openTotal}));
   text('board-sub-feed',t('boardFeedTab',{n:events.length}));
   for(const btn of document.querySelectorAll('[data-board-sub]')){
     btn.setAttribute('aria-pressed',String(btn.dataset.boardSub===boardSub));
   }
+  hidden('board-search-wrap',boardSub!=='tasks');
+  hidden('board-search-clear',!searchQuery.length);
   hidden('board-status-filters',boardSub!=='tasks');
   hidden('board-task-list',boardSub!=='tasks');
   hidden('board-feed-list',boardSub!=='feed');
@@ -726,25 +802,37 @@ function renderBoard(force=false){
     chip.setAttribute('aria-pressed',String(chip.dataset.statusFilter===statusFilter));
   }
 
-  const groups=Array.isArray(todos.groups)?todos.groups:[];
+  const activeGroups=Array.isArray(todos.groups)?todos.groups:[...new Set(items.filter(i=>!i.done&&i.group).map(i=>i.group))];
+  const doneGroups=Array.isArray(todos.doneGroups)?todos.doneGroups:[...new Set(items.filter(i=>i.done&&i.group).map(i=>i.group))];
+  const allGroups=Array.isArray(todos.allGroups)?todos.allGroups:[...new Set([...activeGroups,...doneGroups])];
+  const visibleGroups=statusFilter==='done'?doneGroups:activeGroups;
   const dl=$('board-group-list');
   if(dl){
-    const dlSig=groups.join('\u0001');
+    const dlSig=allGroups.join('\u0001');
     if(dl.dataset.sig!==dlSig){
       dl.dataset.sig=dlSig;
-      dl.innerHTML=groups.map(g=>`<option value="${escHtml(g)}"></option>`).join('');
+      dl.innerHTML=allGroups.map(g=>`<option value="${escHtml(g)}"></option>`).join('');
     }
   }
   let activeGroup=groupFilter.startsWith('group:')?groupFilter.slice(6):null;
-  if(activeGroup!==null&&!groups.includes(activeGroup)){groupFilter='all';activeGroup=null;}
+  if(activeGroup!==null&&!visibleGroups.includes(activeGroup)){groupFilter='all';activeGroup=null;}
   const groupBar=$('board-group-bar');
   if(groupBar){
-    const showGroups=boardSub==='tasks'&&groups.length>0;
+    const showGroups=boardSub==='tasks'&&visibleGroups.length>0;
     groupBar.hidden=!showGroups;
     if(showGroups){
+      const groupCounts=new Map();
+      for(const it of items){
+        if(!it.group)continue;
+        if(statusFilter==='done'?(!it.done):(it.done))continue;
+        groupCounts.set(it.group,(groupCounts.get(it.group)||0)+1);
+      }
       const pills=[
         `<button type="button" class="group-pill" data-group-filter="all" aria-pressed="${groupFilter==='all'}">${escHtml(t('todoGroupAll'))}</button>`,
-        ...groups.map(g=>`<button type="button" class="group-pill" data-group-filter="group:${escHtml(g)}" aria-pressed="${groupFilter===`group:${g}`}">${escHtml(g)}</button>`),
+        ...visibleGroups.map(g=>{
+          const cnt=groupCounts.get(g)||0;
+          return `<button type="button" class="group-pill" data-group-filter="group:${escHtml(g)}" aria-pressed="${groupFilter===`group:${g}`}">${escHtml(cnt?`${g} (${cnt})`:g)}</button>`;
+        }),
       ].join('');
       if(groupBar.dataset.sig!==pills){groupBar.dataset.sig=pills;groupBar.innerHTML=pills;}
     }
@@ -763,18 +851,27 @@ function renderBoard(force=false){
   const interactingInList=Boolean(listEl&&activeEl&&listEl.contains(activeEl)&&activeEl.matches('input,textarea,select'));
   if(!force&&(editingId||dispatchingId||reportingId||interactingInList))return;
 
+  const convMap=new Map(conversations.map(c=>[c.id,c]));
+  const needle=searchQuery.trim().toLowerCase();
+  const matchesSearch=item=>{
+    if(!needle)return true;
+    const liveTitle=item.assigneeConversationId?(convMap.get(item.assigneeConversationId)?.title||''):'';
+    if([item.id,item.title,item.group,item.note,item.dueDate,item.assigneeTitle,liveTitle].some(v=>String(v||'').toLowerCase().includes(needle)))return true;
+    return Array.isArray(item.reports)&&item.reports.some(r=>String(r.message||'').toLowerCase().includes(needle)||String(r.author||'').toLowerCase().includes(needle));
+  };
+
   const baseMatches=items.filter(item=>{
     const st=item.done?'done':(item.status||'todo');
     if(statusFilter==='open'){if(item.done)return false;}
     else if(st!==statusFilter)return false;
     if(activeGroup!==null&&item.group!==activeGroup)return false;
+    if(!matchesSearch(item))return false;
     return true;
   });
 
-  const convMap=new Map(conversations.map(c=>[c.id,c]));
-  const convRunSig=conversations.map(c=>`${c.id}:${c.running?1:0}:${c.title}`).join(',');
+  const convRunSig=conversations.map(c=>`${c.id}:${c.running?1:0}:${c.pinned?1:0}:${c.title}`).join(',');
   const minuteBucket=Math.floor((Date.now()+serverOffset)/60000);
-  const sig=JSON.stringify([todos.revision,today,dateScope,selectedDate,weekMonday,statusFilter,groupFilter,language.language,editingId,dispatchingId,dispatchSpawnMode,reportingId,[...expandedReports],convRunSig,minuteBucket]);
+  const sig=JSON.stringify([todos.revision,today,dateScope,selectedDate,weekMonday,statusFilter,groupFilter,needle,language.language,editingId,dispatchingId,dispatchSpawnMode,reportingId,[...expandedReports],convRunSig,minuteBucket]);
   if(!force&&sig===lastBoardSig)return;
   lastBoardSig=sig;
 
@@ -818,8 +915,15 @@ function renderBoard(force=false){
     if(dayItems.length){
       parts.push(dayItems.map(item=>renderCardHtml(item,ctx)).join(''));
     }else if(!(selectedDate===today&&overdueMatches.length>0)){
-      const emptyMsg=items.length===0?t('boardEmptyTasks'):(statusFilter==='done'?t('todoEmptyDone'):t('dayEmpty'));
+      const emptyMsg=items.length===0?t('boardEmptyTasks'):(needle?t('todoEmptyFiltered'):(statusFilter==='done'?t('todoEmptyDone'):t('dayEmpty')));
       parts.push(`<p class="board-empty">${escHtml(emptyMsg)}</p>`);
+    }
+    const otherSearchMatches=needle?baseMatches.filter(i=>i.dueDate!==selectedDate&&!(selectedDate===today&&overdueSet.has(i.id))).length:0;
+    if(otherSearchMatches>0){
+      parts.push(`<div class="board-hint-bar">
+        <span>${escHtml(t('boardSearchAllHint',{n:otherSearchMatches}))}</span>
+        <button type="button" class="pill-btn accent" data-board-action="open-search-all">${escHtml(t('boardSearchAllBtn'))} →</button>
+      </div>`);
     }
 
     if(statusFilter==='open'&&dayDoneTotal>0){
@@ -922,6 +1026,12 @@ $('coord-jump-btn')?.addEventListener('click',()=>{
   const id=boardTodos?.coordinator?.conversationId;
   if(id)openConversation(id);
 });
+$('coord-suggest-btn')?.addEventListener('click',async()=>{
+  const btn=$('coord-suggest-btn');
+  const cid=btn?.dataset?.convId||'';
+  if(!cid)return;
+  await runTodoMutation({action:'setCoordinator',conversationId:cid,title:btn?.dataset?.convTitle||''});
+});
 $('coord-pin-btn')?.addEventListener('click',async()=>{
   const cid=currentConvId();
   if(!cid)return;
@@ -963,7 +1073,7 @@ $('week-next-btn')?.addEventListener('click',()=>{
 });
 $('week-today-btn')?.addEventListener('click',()=>{
   const td=effectiveToday();
-  dateScope='day';selectedDate=td;weekMonday=mondayOfWeek(td);
+  dateScope='day';localSet('ag-pulse-board-scope','day');selectedDate=td;weekMonday=mondayOfWeek(td);
   composeDueTouched=false;
   syncComposeDueInput(td);
   renderBoard(true);
@@ -971,6 +1081,7 @@ $('week-today-btn')?.addEventListener('click',()=>{
 for(const btn of document.querySelectorAll('[data-date-scope]')){
   btn.addEventListener('click',()=>{
     dateScope=btn.dataset.dateScope||'day';
+    localSet('ag-pulse-board-scope',dateScope);
     const td=effectiveToday();
     if(dateScope==='day'){
       const weekEnd=addCalendarDays(weekMonday,6);
@@ -986,7 +1097,7 @@ for(const btn of document.querySelectorAll('[data-date-scope]')){
 $('week-days')?.addEventListener('click',(e)=>{
   const dayBtn=e.target?.closest?.('[data-week-day]');
   if(!dayBtn?.dataset?.weekDay)return;
-  dateScope='day';
+  dateScope='day';localSet('ag-pulse-board-scope','day');
   selectedDate=dayBtn.dataset.weekDay;
   weekMonday=mondayOfWeek(selectedDate);
   composeDueTouched=false;
@@ -1026,7 +1137,7 @@ $('board-compose')?.addEventListener('submit',async(e)=>{
       selectedDate=dueDate;
       weekMonday=mondayOfWeek(dueDate);
     }else if(!dueDate&&dateScope==='day'){
-      dateScope='unscheduled';
+      dateScope='unscheduled';localSet('ag-pulse-board-scope','unscheduled');
     }
     composeDueTouched=false;
     syncComposeDueInput(effectiveToday());
@@ -1034,6 +1145,27 @@ $('board-compose')?.addEventListener('submit',async(e)=>{
   }
 });
 
+$('board-search-input')?.addEventListener('input',(e)=>{
+  searchQuery=e.target.value||'';
+  hidden('board-search-clear',!searchQuery.length);
+  renderBoard(true);
+});
+$('board-search-clear')?.addEventListener('click',()=>{
+  const inp=$('board-search-input');
+  if(inp){inp.value='';inp.focus();}
+  searchQuery='';
+  hidden('board-search-clear',true);
+  renderBoard(true);
+});
+$('board-search-input')?.addEventListener('keydown',(e)=>{
+  if(e.key==='Escape'&&searchQuery){
+    e.preventDefault();
+    e.target.value='';
+    searchQuery='';
+    hidden('board-search-clear',true);
+    renderBoard(true);
+  }
+});
 for(const btn of document.querySelectorAll('[data-board-sub]')){
   btn.addEventListener('click',()=>{boardSub=btn.dataset.boardSub;renderBoard(true);});
 }
@@ -1092,7 +1224,7 @@ $('board-task-list')?.addEventListener('dblclick',(e)=>{
 $('board-task-list')?.addEventListener('click',async(e)=>{
   const jumpDayBtn=e.target?.closest?.('[data-jump-day]');
   if(jumpDayBtn?.dataset?.jumpDay){
-    dateScope='day';
+    dateScope='day';localSet('ag-pulse-board-scope','day');
     selectedDate=jumpDayBtn.dataset.jumpDay;
     weekMonday=mondayOfWeek(selectedDate);
     composeDueTouched=false;
@@ -1113,11 +1245,15 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
       return;
     }
     if(act==='open-unscheduled'){
-      dateScope='unscheduled';composeDueTouched=false;syncComposeDueInput(effectiveToday());renderBoard(true);
+      dateScope='unscheduled';localSet('ag-pulse-board-scope','unscheduled');composeDueTouched=false;syncComposeDueInput(effectiveToday());renderBoard(true);
       return;
     }
     if(act==='open-day-done'){
       statusFilter='done';renderBoard(true);
+      return;
+    }
+    if(act==='open-search-all'){
+      dateScope='all';localSet('ag-pulse-board-scope','all');composeDueTouched=false;syncComposeDueInput(effectiveToday());renderBoard(true);
       return;
     }
   }
@@ -1131,6 +1267,20 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
 
   if(action==='move-today'){
     await runTodoMutation({action:'setDueDate',id,dueDate:effectiveToday()});
+    return;
+  }
+  if(action==='move-tomorrow'){
+    await runTodoMutation({action:'setDueDate',id,dueDate:addCalendarDays(effectiveToday(),1)});
+    return;
+  }
+  if(action==='set-edit-today'){
+    const inp=$('board-edit-due');
+    if(inp)inp.value=effectiveToday();
+    return;
+  }
+  if(action==='set-edit-tomorrow'){
+    const inp=$('board-edit-due');
+    if(inp)inp.value=addCalendarDays(effectiveToday(),1);
     return;
   }
   if(action==='clear-edit-due'){

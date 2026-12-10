@@ -15,6 +15,7 @@ const html=panelPageSource();
 const code=panelAppSource(),requests=[],errors=[],results=[];
 const id='11111111-1111-1111-1111-111111111111';
 const workerId='22222222-2222-2222-2222-222222222222';
+const dailyCoordId='33333333-3333-3333-3333-333333333333';
 let prefs={language:'en',revision:1},metricsCalls=0,failMetrics=false,rate=38.7;
 const transcriptSample={version:1,status:'ready',complete:true,userTokens:100,assistantTokens:200,toolTokens:50,systemTokens:10,totalTokens:360,matchedSteps:4,compactionMarkers:1,imageSteps:0};
 const fixtureToday='2026-12-03';
@@ -27,11 +28,14 @@ const makeBoardTodos=()=>({
  todayDoneCount:boardItems.filter(i=>i.done&&i.dueDate===fixtureToday).length,
  unscheduledCount:boardItems.filter(i=>!i.done&&!i.dueDate).length,
  statusCounts:{todo:boardItems.filter(i=>!i.done&&(i.status||'todo')==='todo').length,in_progress:boardItems.filter(i=>!i.done&&i.status==='in_progress').length,review:boardItems.filter(i=>!i.done&&i.status==='review').length,blocked:boardItems.filter(i=>!i.done&&i.status==='blocked').length,done:boardItems.filter(i=>i.done).length},
- groups:[...new Set(boardItems.map(i=>i.group).filter(Boolean))],
+ groups:[...new Set(boardItems.filter(i=>!i.done).map(i=>i.group).filter(Boolean))],
+ doneGroups:[...new Set(boardItems.filter(i=>i.done).map(i=>i.group).filter(Boolean))],
+ allGroups:[...new Set(boardItems.map(i=>i.group).filter(Boolean))],
 });
 const sampleConversations=[
- {id,title:'Coordinator Chat',summary:'',runState:'RUN_STATE_IDLE',running:false,projectId:'p1',pinned:true,updateTime:new Date().toISOString()},
+ {id,title:'20261202【总控】',summary:'',runState:'RUN_STATE_IDLE',running:false,projectId:'p1',pinned:true,updateTime:new Date().toISOString()},
  {id:workerId,title:'Ops Worker Chat',summary:'',runState:'RUN_STATE_RUNNING',running:true,projectId:'p1',pinned:false,updateTime:new Date().toISOString()},
+ {id:dailyCoordId,title:'20261203【总控】',summary:'',runState:'RUN_STATE_IDLE',running:false,projectId:'p1',pinned:false,updateTime:new Date().toISOString()},
 ];
 const sample=()=>({connection:'live',serverTime:new Date().toISOString(),quotaUpdatedAt:new Date().toISOString(),preferences:prefs,todos:makeBoardTodos(),groups:[{id:'gemini',name:'Gemini',windows:{'5h':{available:true,remaining:.8,resetAt:new Date(Date.now()+3600000).toISOString()},weekly:{available:true,remaining:.75,resetAt:new Date(Date.now()+86400000).toISOString()}}}],speed:{transcriptStats:transcriptSample,...trajectoryMetrics({trajectory:{cascadeId:id,steps:[{type:'USER_INPUT'}],generatorMetadata:Array.from({length:23},(_,i)=>({chatModel:{modelDisplayName:'Gemini 3.8 Flash',streamingDuration:(100/rate)+'s',timeToFirstToken:'1.2s',usage:{messageId:'fixture-'+i,inputTokens:100,cacheReadTokens:300,outputTokens:100,responseOutputTokens:100,cacheWriteTokens:0,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:20000,maxContextTokens:100000}}}}))}})}});
 const server=createServer(async(req,res)=>{
@@ -66,7 +70,7 @@ const server=createServer(async(req,res)=>{
  if(path==='/app.js'){res.setHeader('Content-Type','application/javascript');res.end(url.searchParams.has('v')?code:'throw new Error("Fixture stale unversioned script");');return;}
  if(path==='/styles.css'){res.setHeader('Content-Type','text/css');res.end(url.searchParams.has('v')?await readFile(join(repo,'sidecars/panel/styles.css')):'');return;}
  if(path==='/theme.css'){res.setHeader('Content-Type','text/css');res.end(createTheme().css(':root'));return;}
- if(path==='/preload.js'){res.setHeader('Content-Type','application/javascript');res.end(url.searchParams.has('sdk')?`window.__jumped=[];window.sidecar={conversationId:${JSON.stringify(id)},fetch:(p,init)=>fetch(${JSON.stringify(base)}+p,init),ui:{toggleConversation:(cid)=>window.__jumped.push(cid)}};document.addEventListener('DOMContentLoaded',()=>document.body.style.background='#fafafa');`:'');return;}
+ if(path==='/preload.js'){res.setHeader('Content-Type','application/javascript');res.end(url.searchParams.has('sdk')?`window.__jumped=[];window.__tabTitles=[];window.sidecar={conversationId:${JSON.stringify(id)},fetch:(p,init)=>fetch(${JSON.stringify(base)}+p,init),ui:{toggleConversation:(cid)=>window.__jumped.push(cid),setTabTitle:(t)=>window.__tabTitles.push(t)}};document.addEventListener('DOMContentLoaded',()=>document.body.style.background='#fafafa');`:'');return;}
  if(path==='/frame'){
   const inner=html.replace('<head>',`<head><base href="${base}/">`).replace('/preload.js','/preload.js?sdk');
   res.setHeader('Content-Type','text/html');res.end(`<iframe title="Dashboard sidecar" style="width:420px;height:700px;border:0" sandbox="allow-scripts" srcdoc="${inner.replaceAll('&','&amp;').replaceAll('"','&quot;')}"></iframe>`);return;
@@ -94,26 +98,45 @@ try{
   assert.equal(await view.locator('#mini-cache').textContent(),'75.0%');
   assert.equal(await view.locator('#mini-context').textContent(),'20%');
 
-  // Exercise Shared Blackboard workflow: pin coordinator, add task, assign, dispatch, jump, activity feed
+  // Exercise Shared Blackboard workflow: pin coordinator, daily rollover suggestion, add task, assign, dispatch, jump, activity feed
   if(mode==='opaque-iframe'){
    await view.locator('#coord-pin-btn').click();
-   await view.locator('#coord-title-btn').filter({hasText:'Coordinator Chat'}).waitFor();
+   await view.locator('#coord-title-btn').filter({hasText:'20261202【总控】'}).waitFor();
+   await view.locator('#coord-suggest-btn').filter({hasText:'20261203【总控】'}).click();
+   await view.locator('#coord-title-btn').filter({hasText:'20261203【总控】'}).waitFor();
   }
   await view.locator('#board-title-input').fill('Check PR66 deployment');
   await view.locator('#board-assignee-input').selectOption(workerId);
   await view.locator('#board-add-btn').click();
   await view.locator('.board-card-title').filter({hasText:'Check PR66 deployment'}).waitFor();
 
-  // Exercise Week View + Overdue escalation & 1-click reschedule to today
+  // Exercise Week View + Overdue escalation, 1-click reschedule to today, search, zombie-group exclusion & move-tomorrow
   boardRev++;
+  boardItems.push({id:'done_z1',title:'Archived legacy item',done:true,status:'done',priority:'low',group:'ZombieGroup',note:'',dueDate:'2026-12-01',source:'manual',assigneeConversationId:null,assigneeTitle:'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:new Date().toISOString()});
   boardItems.unshift({id:'ov1',title:'Overdue audit task',done:false,status:'todo',priority:'high',group:'Ops',note:'',dueDate:'2026-12-01',source:'manual',assigneeConversationId:null,assigneeTitle:'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:null});
   await view.locator('#refresh-button').click();
   await view.locator('#board-overdue-box .board-card.is-overdue').waitFor();
+  const groupTexts=await view.locator('#board-group-bar button').allTextContents();
+  assert.equal(groupTexts.some(g=>g.includes('ZombieGroup')),false,'Completed-only group must not clutter active group pills');
+  assert.equal(groupTexts.some(g=>g.includes('Ops (1)')),true,'Active group pill displays open count');
   await view.locator('[data-board-action="reschedule-all-overdue"]').click();
   await view.locator('#board-overdue-box').waitFor({state:'detached'});
+
+  // Exercise instant search & clear
+  await view.locator('#board-search-input').fill('Overdue audit');
+  assert.equal(await view.locator('.board-card').count(),1);
+  await view.locator('#board-search-clear').click();
+  assert.equal(await view.locator('.board-card').count(),2);
+
+  // Exercise 1-click move-tomorrow on ov1
+  await view.locator('.board-card[data-todo-id="ov1"] [data-card-action="move-tomorrow"]').click();
+  await view.locator('.board-card[data-todo-id="ov1"]').waitFor({state:'detached'});
+  assert.equal(boardItems.find(x=>x.id==='ov1').dueDate,'2026-12-04');
+
   await view.locator('#scope-week-btn').click();
   await view.locator('.day-group-head').first().waitFor();
   await view.locator('#week-today-btn').click();
+  await view.locator('#scope-day-btn').click();
 
   await view.locator('.board-card[data-todo-id^="t"] [data-card-action="dispatch"]').first().click();
   await view.locator('#board-dispatch-instruction').fill('Run dry-run twice');
@@ -123,6 +146,8 @@ try{
   if(mode==='opaque-iframe'){
    await view.locator('.board-card.status-in_progress [data-card-action="jump"]').click();
    assert.deepEqual(await view.locator('html').evaluate(()=>window.__jumped),[workerId]);
+   const tabTitles=await view.locator('html').evaluate(()=>window.__tabTitles);
+   assert.ok(tabTitles.some(t=>typeof t==='string'&&t.includes('Pulse')),`Expected live setTabTitle calls, got ${JSON.stringify(tabTitles)}`);
   }
   await view.locator('#board-sub-feed').click();
   await view.locator('.feed-item').first().waitFor();

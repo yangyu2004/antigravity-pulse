@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { platformPaths } from './platform.mjs';
 
 const SCHEMA_VERSION = 1;
-const MAX_ITEMS = 200;
+const MAX_ITEMS = 300;
+const MAX_ACTIVE_ITEMS = 200;
 const MAX_TITLE_LEN = 140;
 const MAX_GROUP_LEN = 24;
 const MAX_NOTE_LEN = 240;
@@ -284,6 +285,31 @@ function pushEvent(doc, nowIso, event) {
   if (doc.events.length > MAX_EVENTS) doc.events.length = MAX_EVENTS;
 }
 
+function ensureCapacityForNewItem(doc, isNewActive = true) {
+  if (isNewActive) {
+    let activeCount = 0;
+    for (const entry of doc.items) {
+      if (!entry.done) activeCount++;
+    }
+    if (activeCount >= MAX_ACTIVE_ITEMS) throw new Error('Todo list is full');
+  }
+  while (doc.items.length >= MAX_ITEMS) {
+    let oldestIdx = -1;
+    let oldestTs = Infinity;
+    for (let i = 0; i < doc.items.length; i++) {
+      const entry = doc.items[i];
+      if (!entry.done) continue;
+      const ts = Date.parse(entry.completedAt || entry.updatedAt || entry.createdAt) || 0;
+      if (ts <= oldestTs) {
+        oldestTs = ts;
+        oldestIdx = i;
+      }
+    }
+    if (oldestIdx < 0) throw new Error('Todo list is full');
+    doc.items.splice(oldestIdx, 1);
+  }
+}
+
 function buildView(doc, nowMs = Date.now()) {
   const today = localDateString(nowMs);
   const items = sortItems(doc.items || []);
@@ -296,28 +322,32 @@ function buildView(doc, nowMs = Date.now()) {
   let todayDoneCount = 0;
   let unscheduledCount = 0;
   const statusCounts = { todo: 0, in_progress: 0, review: 0, blocked: 0, done: 0 };
-  const groupCounts = new Map();
+  const activeGroupCounts = new Map();
+  const doneGroupCounts = new Map();
   for (const item of items) {
     const st = item.done ? 'done' : normalizeStatus(item.status, 'todo');
     statusCounts[st] = (statusCounts[st] || 0) + 1;
     if (item.done) {
       doneCount++;
       if (item.dueDate === today) todayDoneCount++;
+      if (item.group) doneGroupCounts.set(item.group, (doneGroupCounts.get(item.group) || 0) + 1);
     } else {
       activeCount++;
       if (item.assigneeConversationId) assignedCount++;
       if (!item.dueDate) unscheduledCount++;
       else if (item.dueDate < today) overdueCount++;
       else if (item.dueDate === today) todayActiveCount++;
+      if (item.group) activeGroupCounts.set(item.group, (activeGroupCounts.get(item.group) || 0) + 1);
     }
     if (item.source === 'ai') aiCount++;
-    if (item.group) {
-      groupCounts.set(item.group, (groupCounts.get(item.group) || 0) + (item.done ? 0 : 1));
-    }
   }
-  const groups = [...groupCounts.entries()]
+  const groups = [...activeGroupCounts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
     .map(([name]) => name);
+  const doneGroups = [...doneGroupCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
+    .map(([name]) => name);
+  const allGroups = [...groups, ...doneGroups.filter(name => !activeGroupCounts.has(name))];
   return {
     schema: SCHEMA_VERSION,
     revision: doc.revision,
@@ -336,6 +366,8 @@ function buildView(doc, nowMs = Date.now()) {
     unscheduledCount,
     statusCounts,
     groups,
+    doneGroups,
+    allGroups,
   };
 }
 
@@ -644,7 +676,7 @@ export class TodoStore {
         : 'todo';
       const done = status === 'done';
       return this._mutate((doc, nowIso, nowMs) => {
-        if (doc.items.length >= MAX_ITEMS) throw new Error('Todo list is full');
+        ensureCapacityForNewItem(doc, !done);
         const dueDate = hasDueDate ? normalizeDueDate(input.dueDate, nowMs) : null;
         if (dueDate === undefined) throw new Error('Invalid due date');
         const id = randomUUID().slice(0, 8);
@@ -1007,9 +1039,32 @@ export class TodoStore {
     }
 
     if (action === 'clearCompleted') {
-      return this._mutate(doc => {
+      const hasBefore = Object.hasOwn(input, 'beforeDate') && input.beforeDate !== null && input.beforeDate !== undefined && input.beforeDate !== '';
+      if (hasBefore && !normalizeDueDate(input.beforeDate, this.now())) throw new Error('Invalid due date');
+      const keepDays = Object.hasOwn(input, 'keepDays') && input.keepDays !== null && input.keepDays !== undefined
+        ? Number(input.keepDays)
+        : null;
+      if (keepDays !== null && (!Number.isInteger(keepDays) || keepDays < 0 || keepDays > 3650)) {
+        throw new Error('Invalid due date');
+      }
+      return this._mutate((doc, _nowIso, nowMs) => {
         const before = doc.items.length;
-        doc.items = doc.items.filter(entry => !entry.done);
+        let cutoffDate = null;
+        if (hasBefore) {
+          cutoffDate = normalizeDueDate(input.beforeDate, nowMs);
+          if (!cutoffDate) throw new Error('Invalid due date');
+        } else if (keepDays !== null && keepDays > 0) {
+          const dt = new Date(nowMs);
+          dt.setDate(dt.getDate() - keepDays);
+          cutoffDate = localDateString(dt.getTime());
+        }
+        doc.items = doc.items.filter(entry => {
+          if (!entry.done) return true;
+          if (!cutoffDate) return false;
+          const completedTs = Date.parse(entry.completedAt || entry.updatedAt || entry.createdAt);
+          if (!Number.isFinite(completedTs)) return false;
+          return localDateString(completedTs) >= cutoffDate;
+        });
         return doc.items.length !== before;
       });
     }
@@ -1072,7 +1127,7 @@ export class TodoStore {
               changed = true;
             }
           } else {
-            if (doc.items.length >= MAX_ITEMS) throw new Error('Todo list is full');
+            ensureCapacityForNewItem(doc, !wantDone);
             const status = wantDone ? 'done' : (rawStatus || 'todo');
             const assigneeConversationId = normalizeConversationId(raw.assigneeConversationId);
             const assigneeTitle = assigneeConversationId ? cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';

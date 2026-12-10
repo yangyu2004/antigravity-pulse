@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.0 — 2026-12-10
+
+- **适配 Antigravity `2.39.0` 桌面端新特性与界面变更**：
+  - **右侧原生 Tab 动态角标标题（`window.sidecar.ui.setTabTitle`）**：联动 `2.39.0` 新增 Sidecar SDK 接口，按优先级实时在右侧栏标签上展示 `Pulse · ⚠延期 N`、`Pulse · 今日 N`、`Pulse · 今日 ✓` 或 `Pulse (N)`，无需点开面板即可一眼看到当日清零或延期状态。
+  - **Gemini 4 模型族与新档位归一化**：`sidecars/panel/context.mjs` 新增对 `Gemini 4 Argon / Carbon / Hydrogen / Neon`（含 `-trial` 与 `(XHigh)` 推理强度）及 `gemini-3.8-flash-tiered` 的显示名标准化，同时严格保持未公开验证的 Gemini 4 官方容量参考为 `null`，仅采信宿主上报的 `maxContextTokens`。
+  - **12 月节日雪花蒙层避让与 `2.39.0` 新增词条全量汉化**：`compat/inline-widget.cjs` 在输入框密度测算中自动忽略 `[data-testid^="holiday-"]` 雪花/冰霜装饰层，防止底栏误判碰撞收缩；`compat/host-i18n.cjs` 补齐 `Overview`（概览面板）、`Customize Sections`、`Files` / `Terminal` / `Subagents`、`hide snow` / `Hide Seasonal Touches`、新版 `/btw` 模型选择器提示、`Turbo` 权限预设、秒级相对时间（`5s ago`）与轮数统计（`5 turns`）简繁汉化。
+- **基于真实高频日常使用的 4 项痛点治理与体验升级**：
+  - **彻底清理已完成任务的「僵尸分组」胶囊**：`compat/todos.mjs` 将活跃分组（`groups`，按未完成数降序）与归档分组（`doneGroups`）分离；右侧黑板与底栏弹窗在查看未完成任务时仅展示仍有待办的活跃分组并附带计数（如 `神笔运维 (3)`），消除大量 0 待办历史分组挤占筛选栏的问题。
+  - **已完成历史自动滚动淘汰 + 按天数归档清理 + CDP 99% 增量轮询减负**：总容量上限提升至 `300` 条（活跃上限 `200` 条），满 `300` 条时自动滚动淘汰最早的已完成归档项，彻底避免日常累积触发 `Todo list is full`；`clearCompleted` 与 `todo-cli.py clear-done` 新增 `--keep-days <N>` / `--before <YYYY-MM-DD>` 选择性归档；底栏 `getMetrics` 支持 `todosRevision` + `todosToday` 增量比对（未变更仅返回 `{todosUnchanged: true}`，跨零点自动失效重拉）。
+  - **黑板日常高频操作提效**：新增全宽实时搜索栏（支持标题 / 分组 / 备注 / 指派会话 / 汇报记录检索与跨日期命中提示）、视图模式记忆（`ag-pulse-board-scope`）、今日未完成卡片一键 `↪ 推到明天` 与编辑抽屉「今天 / 明天 / 清空」快捷日期按钮、以及检测到新一日 `YYYYMMDD【总控】` 会话时的 `⚡ 切换 YYYYMMDD【总控】` 一键换班按钮与下拉框总控置顶排序。
+  - **修复中文标题自动重命名卡在 `新建中文对话` 的问题**：`sidecars/panel/title-renamer.mjs` 停止向服务端 `annotations.title` 写入占位符 `新建中文对话`（避免遮蔽宿主自带摘要），将首轮有效提问扫描窗口从 48KB 扩大至 192KB，并在后台按优先级分批自动自愈历史遗留的 `新建中文对话` 会话（不覆盖用户手改中文标题、无饥饿无重复 RPC）。
+
 ## 0.11.0 — 2026-12-03
 
 - **右侧共享黑板新增「按日期周视图 + 延期任务加重警示」**：

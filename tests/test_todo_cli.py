@@ -383,6 +383,71 @@ class TodoCliTests(unittest.TestCase):
             by_title2 = {x['title']: x for x in json.loads(r_all2.stdout)['items']}
             self.assertIsNone(by_title2['同步日期任务']['dueDate'])
 
+    def test_selective_clear_done_and_rolling_eviction_past_300(self):
+        from datetime import datetime, timedelta
+        now = datetime.now().astimezone()
+        old_iso = (now - timedelta(days=10)).isoformat()
+        recent_iso = now.isoformat()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'todos.json'
+            # Seed 120 old done items + 1 recent done item + 179 active items = 300 items
+            items = []
+            for i in range(120):
+                items.append({
+                    'id': f'old_{i:04d}',
+                    'title': f'十天前完成 {i}',
+                    'done': True,
+                    'status': 'done',
+                    'priority': 'normal',
+                    'group': '归档',
+                    'createdAt': old_iso,
+                    'updatedAt': old_iso,
+                    'completedAt': old_iso,
+                })
+            items.append({
+                'id': 'recent01',
+                'title': '今天刚完成',
+                'done': True,
+                'status': 'done',
+                'priority': 'normal',
+                'group': '今日',
+                'createdAt': recent_iso,
+                'updatedAt': recent_iso,
+                'completedAt': recent_iso,
+            })
+            for i in range(179):
+                items.append({
+                    'id': f'act_{i:04d}',
+                    'title': f'活跃任务 {i}',
+                    'done': False,
+                    'status': 'todo',
+                    'priority': 'normal',
+                    'group': '活跃',
+                    'createdAt': recent_iso,
+                    'updatedAt': recent_iso,
+                    'completedAt': None,
+                })
+            file.write_text(json.dumps({'schema': 1, 'revision': 1, 'items': items}, ensure_ascii=False), encoding='utf-8')
+
+            # Adding item #301 must evict oldest done item (old_0000) and succeed
+            r_add = self._run_cli('add', '第180条活跃任务', '--group', '活跃', '--json', todos_file=file)
+            self.assertEqual(r_add.returncode, 0, r_add.stderr)
+            doc_after_add = json.loads(file.read_text(encoding='utf-8'))
+            self.assertEqual(len(doc_after_add['items']), 300)
+            ids_after_add = {x['id'] for x in doc_after_add['items']}
+            self.assertNotIn('old_0000', ids_after_add)
+            self.assertIn('recent01', ids_after_add)
+
+            # clear-done --keep-days 3 removes the remaining 119 old done items while preserving recent01
+            r_clr = self._run_cli('clear-done', '--keep-days', '3', '--json', todos_file=file)
+            self.assertEqual(r_clr.returncode, 0, r_clr.stderr)
+            clr_data = json.loads(r_clr.stdout)
+            self.assertEqual(clr_data['cleared'], 119)
+            doc_after_clr = json.loads(file.read_text(encoding='utf-8'))
+            done_remaining = [x['id'] for x in doc_after_clr['items'] if x['done']]
+            self.assertEqual(done_remaining, ['recent01'])
+
 
 if __name__ == '__main__':
     unittest.main()

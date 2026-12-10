@@ -73,10 +73,23 @@ test('provider references never override a valid host capacity or infer compacti
   for(const model of ['gemini-3.8-flash-n','MODEL_PLACEHOLDER_M318','claude-sonnet-5.5','claude-sonnet-4-6','gpt-oss-120b'])assert.equal(modelCompressionLimit(model),null);
 
   assert.equal(formatModelName('gemini-3.8-flash-n'), 'Gemini 3.8 Flash');
+  assert.equal(formatModelName('gemini-3.8-flash-tiered'), 'Gemini 3.8 Flash');
+  assert.equal(modelContextCapacity('gemini-3.8-flash-tiered'), 1048576);
   assert.equal(formatModelName('MODEL_PLACEHOLDER_M318'), 'Gemini 3.8 Flash (High)');
   assert.equal(formatModelName('MODEL_PLACEHOLDER_M319'), 'Gemini 3.8 Flash (Medium)');
   assert.equal(formatModelName('MODEL_PLACEHOLDER_M320'), 'Gemini 3.8 Flash (Low)');
   assert.equal(formatModelName('MODEL_PLACEHOLDER_M317'), 'MODEL_PLACEHOLDER_M317');
+
+  // Antigravity 2.39.0 Gemini 4 models normalize display names cleanly without inventing unverified provider capacities
+  assert.equal(formatModelName('gemini-4-argon-trial'), 'Gemini 4 Argon');
+  assert.equal(formatModelName('Gemini 4 Carbon (High)'), 'Gemini 4 Carbon (High)');
+  assert.equal(formatModelName('Gemini 4 Hydrogen (XHigh)'), 'Gemini 4 Hydrogen (XHigh)');
+  assert.equal(formatModelName('Gemini 4 Neon (XHigh)'), 'Gemini 4 Neon (XHigh)');
+  assert.equal(formatModelName('Gemini 4 Neon Extra High'), 'Gemini 4 Neon (XHigh)');
+  for (const m4 of ['gemini-4-argon-trial', 'Gemini 4 Carbon (High)', 'Gemini 4 Hydrogen (XHigh)', 'Gemini 4 Neon (XHigh)']) {
+    assert.equal(modelContextReference(m4), null, `Do not invent unverified provider reference for ${m4}`);
+    assert.equal(modelContextCapacity(m4), null);
+  }
 
   const result = contextMetrics(
     { estimatedTokensUsed: 128000, maxContextTokens: 256000 },

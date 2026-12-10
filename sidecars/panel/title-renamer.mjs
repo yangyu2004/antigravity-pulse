@@ -5,9 +5,10 @@ import { randomUUID } from 'node:crypto';
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HAN_RE = /\p{Script=Han}/u;
-const HEAD_READ_BYTES = 49152;
+const HEAD_READ_BYTES = 196608;
 const MAX_TITLE_CHARS = 18;
 const MAX_RENAMED_ENTRIES = 512;
+const LEGACY_PLACEHOLDER_TITLE = '新建中文对话';
 // 宿主有时把首条提问原样塞进标题，超过这个长度且与提问开头一致时视为原文堆砌
 const RAW_TITLE_MIN_CHARS = 24;
 
@@ -101,6 +102,37 @@ export class TitleRenamer {
     if (activeId && map[activeId] && !entries.some(([k]) => k.toLowerCase() === activeId)) {
       entries.unshift([activeId, map[activeId]]);
     }
+    if (sweepRecent) {
+      const inEntries = new Set(entries.map(([k]) => k.toLowerCase()));
+      const candidates = [];
+      for (const [savedId, rec] of Object.entries(state.renamed)) {
+        if (!rec?.provisional || rec.locked || inEntries.has(savedId)) continue;
+        if (rec.title === LEGACY_PLACEHOLDER_TITLE) {
+          candidates.push({ id: savedId, priority: 2, updatedAt: rec.updatedAt || 0 });
+          inEntries.add(savedId);
+          continue;
+        }
+        const modMs = Date.parse(map[savedId]?.lastModifiedTime || '') || 0;
+        if (map[savedId] && modMs > (rec.updatedAt || 0)) {
+          candidates.push({ id: savedId, priority: 0, updatedAt: rec.updatedAt || 0 });
+          inEntries.add(savedId);
+        }
+      }
+      for (const [rawId, meta] of Object.entries(map)) {
+        const lowerId = rawId.toLowerCase();
+        const existingRec = state.renamed[lowerId];
+        if (inEntries.has(lowerId) || existingRec?.locked || existingRec?.clearedLegacyAt) continue;
+        if (String(meta?.summary || '').trim() === LEGACY_PLACEHOLDER_TITLE) {
+          candidates.push({ id: lowerId, rawId, priority: 1, updatedAt: 0 });
+          inEntries.add(lowerId);
+        }
+      }
+      candidates.sort((a, b) => b.priority - a.priority || a.updatedAt - b.updatedAt);
+      for (const cand of candidates.slice(0, 4)) {
+        const key = cand.rawId || cand.id;
+        entries.push([cand.id, map[key] || map[cand.id] || {}]);
+      }
+    }
 
     let dirty = false;
     for (const [rawId, meta] of entries) {
@@ -108,39 +140,40 @@ export class TitleRenamer {
       const id = rawId.toLowerCase();
       const record = state.renamed[id];
       const currentTitle = String(meta?.summary || '').trim();
+      const modMs = meta?.lastModifiedTime ? (Date.parse(meta.lastModifiedTime) || 0) : 0;
+      const watermark = Math.max(now, modMs);
       if (record?.locked) {
         // 旧版本把宿主写入的整段提问原样锁定了；只修这种原文堆砌标题，用户手动起的短标题不动
         if (!record.skippedHistorical && !record.compacted && record.title && await this.isRawPromptTitle(id, currentTitle || record.title)) {
-          if (await this.compactRawTitle(id, currentTitle || record.title, state, now)) dirty = true;
+          if (await this.compactRawTitle(id, currentTitle || record.title, state, watermark)) dirty = true;
         }
         continue;
       }
-      if (!currentTitle || currentTitle === '未命名会话' || /^new conversation$/i.test(currentTitle)) continue;
+      if (!record?.provisional && (!currentTitle || currentTitle === '未命名会话' || /^new conversation$/i.test(currentTitle))) continue;
 
-      if (record?.provisional && currentTitle !== record.title && HAN_RE.test(currentTitle)) {
-        state.renamed[id] = { title: currentTitle, locked: true, updatedAt: now };
+      if (record?.provisional && currentTitle && currentTitle !== record.title && currentTitle !== LEGACY_PLACEHOLDER_TITLE && HAN_RE.test(currentTitle)) {
+        state.renamed[id] = { title: currentTitle, locked: true, updatedAt: watermark };
         dirty = true;
         continue;
       }
 
-      if (HAN_RE.test(currentTitle) && !record?.provisional) {
+      if (HAN_RE.test(currentTitle) && currentTitle !== LEGACY_PLACEHOLDER_TITLE && !record?.provisional) {
         if (await this.isRawPromptTitle(id, currentTitle)) {
-          if (await this.compactRawTitle(id, currentTitle, state, now)) dirty = true;
+          if (await this.compactRawTitle(id, currentTitle, state, watermark)) dirty = true;
           continue;
         }
-        state.renamed[id] = { title: currentTitle, locked: true, updatedAt: now };
+        state.renamed[id] = { title: currentTitle, locked: true, updatedAt: watermark };
         dirty = true;
         continue;
       }
 
-      const modMs = meta?.lastModifiedTime ? Date.parse(meta.lastModifiedTime) : 0;
-      if (modMs > 0 && modMs < state.installedAtMs) {
+      if (!record?.provisional && currentTitle !== LEGACY_PLACEHOLDER_TITLE && modMs > 0 && modMs < state.installedAtMs) {
         state.renamed[id] = { locked: true, skippedHistorical: true };
         dirty = true;
         continue;
       }
 
-      const changed = await this.renameIfChineseConversation(id, Boolean(record?.provisional), state, now);
+      const changed = await this.renameIfChineseConversation(id, record, state, watermark, currentTitle);
       if (changed) dirty = true;
     }
 
@@ -173,21 +206,45 @@ export class TitleRenamer {
     return true;
   }
 
-  async renameIfChineseConversation(id, provisional, state, now) {
+  async renameIfChineseConversation(id, prevRecord, state, now, currentTitle = '') {
+    const provisional = Boolean(prevRecord?.provisional);
+    const hadLegacyPlaceholder = prevRecord?.title === LEGACY_PLACEHOLDER_TITLE || (!prevRecord?.clearedLegacyAt && currentTitle === LEGACY_PLACEHOLDER_TITLE);
     const convDir = join(this.brainRoot, id);
     const transcriptPath = join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
     const stepsFile = join(convDir, 'scratch', 'task_steps.json');
 
     const info = await this.readFirstPrompts(transcriptPath);
-    if (!info) return false;
+    if (!info) {
+      if (hadLegacyPlaceholder) {
+        await this.client.call('UpdateConversationAnnotations', {
+          cascadeId: id,
+          annotations: { title: '' },
+          mergeAnnotations: true
+        }).catch(() => {});
+        state.renamed[id] = { title: '', provisional: false, locked: true, updatedAt: now };
+        return true;
+      }
+      return false;
+    }
 
-    if (info.firstCreatedAtMs > 0 && info.firstCreatedAtMs < state.installedAtMs) {
+    if (!provisional && !hadLegacyPlaceholder && info.firstCreatedAtMs > 0 && info.firstCreatedAtMs < state.installedAtMs) {
       state.renamed[id] = { locked: true, skippedHistorical: true };
       return true;
     }
 
     const combinedUser = info.userPrompts.join('\n');
-    if (!HAN_RE.test(combinedUser)) return false;
+    if (!HAN_RE.test(combinedUser)) {
+      if (hadLegacyPlaceholder) {
+        await this.client.call('UpdateConversationAnnotations', {
+          cascadeId: id,
+          annotations: { title: '' },
+          mergeAnnotations: true
+        }).catch(() => {});
+        state.renamed[id] = { title: '', provisional: false, locked: true, updatedAt: now };
+        return true;
+      }
+      return false;
+    }
 
     let derived = '';
     try {
@@ -203,11 +260,27 @@ export class TitleRenamer {
       derived = this.summarizeToTitle(substantivePrompt);
     }
 
-    let isProvisional = false;
     if (!derived) {
-      if (provisional) return false;
-      derived = '新建中文对话';
-      isProvisional = true;
+      // Never write dummy '新建中文对话' onto server annotations (which hides host summaries);
+      // if an older version wrote it, clear the annotation back to '' once so host summary shows.
+      if (hadLegacyPlaceholder) {
+        await this.client.call('UpdateConversationAnnotations', {
+          cascadeId: id,
+          annotations: { title: '' },
+          mergeAnnotations: true
+        });
+        state.renamed[id] = { title: '', provisional: true, locked: false, clearedLegacyAt: now, updatedAt: now };
+        return true;
+      }
+      if (provisional) {
+        if ((prevRecord?.updatedAt || 0) < now) {
+          state.renamed[id] = { ...prevRecord, title: '', provisional: true, locked: false, updatedAt: now };
+          return true;
+        }
+        return false;
+      }
+      state.renamed[id] = { title: '', provisional: true, locked: false, updatedAt: now };
+      return true;
     }
 
     await this.client.call('UpdateConversationAnnotations', {
@@ -218,8 +291,8 @@ export class TitleRenamer {
 
     state.renamed[id] = {
       title: derived,
-      provisional: isProvisional,
-      locked: !isProvisional,
+      provisional: false,
+      locked: true,
       updatedAt: now
     };
     return true;

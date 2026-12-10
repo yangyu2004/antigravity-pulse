@@ -16,7 +16,8 @@ import urllib.request
 import uuid
 
 SCHEMA_VERSION = 1
-MAX_ITEMS = 200
+MAX_ITEMS = 300
+MAX_ACTIVE_ITEMS = 200
 MAX_TITLE_LEN = 140
 MAX_GROUP_LEN = 24
 MAX_NOTE_LEN = 240
@@ -269,15 +270,16 @@ def _file_lock(target: Path):
             pass
 
 
-def _sort_items(items):
-    def _ts(val):
-        if not isinstance(val, str):
-            return 0.0
-        try:
-            return datetime.fromisoformat(val.replace('Z', '+00:00')).timestamp()
-        except ValueError:
-            return 0.0
+def _ts(val):
+    if not isinstance(val, str):
+        return 0.0
+    try:
+        return datetime.fromisoformat(val.replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return 0.0
 
+
+def _sort_items(items):
     return sorted(
         items,
         key=lambda x: (
@@ -502,6 +504,23 @@ def _bump_and_save(path: Path, doc):
     doc['items'] = _sort_items(doc['items'])
     _write_doc_atomic(path, doc)
     return doc
+
+
+def _ensure_capacity_for_new_item(doc, is_new_active=True):
+    if is_new_active:
+        active_count = sum(1 for x in doc['items'] if not x.get('done'))
+        if active_count >= MAX_ACTIVE_ITEMS:
+            raise RuntimeError(f'Todo list is full ({MAX_ACTIVE_ITEMS} active items max)')
+    while len(doc['items']) >= MAX_ITEMS:
+        done_candidates = [
+            (i, _ts(x.get('completedAt') or x.get('updatedAt') or x.get('createdAt') or ''))
+            for i, x in enumerate(doc['items'])
+            if x.get('done')
+        ]
+        if not done_candidates:
+            raise RuntimeError(f'Todo list is full ({MAX_ACTIVE_ITEMS} active items max)')
+        oldest_idx = min(done_candidates, key=lambda pair: pair[1])[0]
+        doc['items'].pop(oldest_idx)
 
 
 # --- Antigravity Local ConversationService & agentapi Helpers ---
@@ -889,8 +908,7 @@ def cmd_add(path: Path, args):
             item = existing
             action = 'updated'
         else:
-            if len(doc['items']) >= MAX_ITEMS:
-                raise RuntimeError('Todo list is full (200 items max)')
+            _ensure_capacity_for_new_item(doc, is_new_active=not done)
             item = {
                 'id': uuid.uuid4().hex[:8],
                 'title': title,
@@ -1050,8 +1068,7 @@ def cmd_dispatch(path: Path, args):
             title = _clean_text(args.title or '', MAX_TITLE_LEN)
             if not title:
                 raise RuntimeError('Todo title is required')
-            if len(doc['items']) >= MAX_ITEMS:
-                raise RuntimeError('Todo list is full (200 items max)')
+            _ensure_capacity_for_new_item(doc)
             now_iso = _now_iso()
             item = {
                 'id': uuid.uuid4().hex[:8],
@@ -1286,8 +1303,7 @@ def cmd_sync(path: Path, args):
                     existing['updatedAt'] = now_iso
                     changed = True
             else:
-                if len(doc['items']) >= MAX_ITEMS:
-                    raise RuntimeError('Todo list is full (200 items max)')
+                _ensure_capacity_for_new_item(doc, is_new_active=not want_done)
                 status = 'done' if want_done else (raw_status or 'todo')
                 aid = _normalize_conv_id(raw.get('assigneeConversationId'))
                 at = _clean_text(raw.get('assigneeTitle', ''), MAX_ASSIGNEE_TITLE_LEN) if aid else ''
@@ -1358,17 +1374,45 @@ def cmd_remove(path: Path, args):
 
 
 def cmd_clear_done(path: Path, args):
+    today_d = _local_today()
+    cutoff_date = None
+    if args.before:
+        cutoff_date = _normalize_due_date(args.before, today=today_d, strict=True)
+        if not cutoff_date:
+            raise RuntimeError('--before must be a valid date')
+    elif args.keep_days is not None:
+        if args.keep_days < 0 or args.keep_days > 3650:
+            raise RuntimeError('--keep-days must be between 0 and 3650')
+        if args.keep_days > 0:
+            cutoff_date = (today_d - timedelta(days=args.keep_days)).isoformat()
+
+    def _keep(entry):
+        if not entry.get('done'):
+            return True
+        if not cutoff_date:
+            return False
+        stamp = entry.get('completedAt') or entry.get('updatedAt') or entry.get('createdAt') or ''
+        try:
+            dt = datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).astimezone().date().isoformat()
+        except ValueError:
+            return False
+        return dt >= cutoff_date
+
     with _file_lock(path):
         doc = _read_doc(path)
         before = len(doc['items'])
-        doc['items'] = [x for x in doc['items'] if not x['done']]
+        doc['items'] = [x for x in doc['items'] if _keep(x)]
         removed = before - len(doc['items'])
         if removed:
             _bump_and_save(path, doc)
     if args.as_json:
-        print(json.dumps({'cleared': removed}, ensure_ascii=False))
+        out = {'cleared': removed}
+        if cutoff_date:
+            out['cutoffDate'] = cutoff_date
+        print(json.dumps(out, ensure_ascii=False))
     else:
-        print(f"已清理 {removed} 条已完成待办。")
+        suffix = f'（保留 {cutoff_date} 及之后完成项）' if cutoff_date else ''
+        print(f"已清理 {removed} 条已完成待办{suffix}。")
     return 0
 
 
@@ -1471,7 +1515,9 @@ def build_parser(prog='todo-cli.py'):
     p_resched.add_argument('--all-overdue', action='store_true', help='Reschedule all overdue active todos (defaults to today)')
     p_resched.add_argument('--json', dest='as_json', action='store_true')
 
-    p_clear = sub.add_parser('clear-done', help='Remove all completed todos')
+    p_clear = sub.add_parser('clear-done', help='Remove completed todos (optionally older than a cutoff)')
+    p_clear.add_argument('--keep-days', type=int, default=None, help='Keep completed todos from the last N days')
+    p_clear.add_argument('--before', default='', help='Only clear todos completed strictly before date (YYYY-MM-DD)')
     p_clear.add_argument('--json', dest='as_json', action='store_true')
     return parser
 

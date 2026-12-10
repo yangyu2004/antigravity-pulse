@@ -40,11 +40,11 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 
 .coord-bar{flex:none;display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--pulse-border);border-radius:9px;background:linear-gradient(155deg,var(--pulse-card),var(--pulse-card-end))}
 .coord-main{display:flex;align-items:center;gap:6px;min-width:0}
-.coord-badge{flex:none;font-size:9px;font-weight:650;padding:2px 6px;border-radius:4px;background:color-mix(in srgb,var(--pulse-accent) 18%,transparent);color:var(--pulse-accent);white-space:nowrap}
+.coord-badge{flex:none;font-size:9px;font-weight:650;padding:2px 6px;border-radius:4px;background:color-mix(in srgb,var(--pulse-accent) 12%,transparent);color:var(--pulse-accent);white-space:nowrap}
 .coord-title-btn{flex:1;min-width:0;border:0;background:transparent;padding:0;text-align:left;color:var(--pulse-foreground);font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .coord-title-btn:hover{color:var(--pulse-accent);text-decoration:underline}
-.coord-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.coord-select{flex:1 1 110px;width:0;min-width:0;max-width:100%;height:23px;border:1px solid var(--pulse-separator);border-radius:6px;padding:0 6px;background:var(--pulse-control);color:var(--pulse-control-text);font-size:10px;overflow:hidden;text-overflow:ellipsis}
+.coord-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.coord-select{flex:1 1 80px;width:0;min-width:0;max-width:100%;height:23px;border:1px solid var(--pulse-separator);border-radius:6px;padding:0 5px;background:var(--pulse-control);color:var(--pulse-control-text);font-size:10px;overflow:hidden;text-overflow:ellipsis}
 
 /* === Weekly Schedule Strip === */
 .week-strip{flex:none;display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--pulse-border);border-radius:9px;background:var(--pulse-card)}
@@ -94,6 +94,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .badge-action-btn:hover{background:color-mix(in srgb,var(--pulse-danger) 18%,var(--pulse-background));border-color:var(--pulse-danger)}
 .badge-action-btn.schedule{border-color:color-mix(in srgb,var(--pulse-accent) 50%,transparent);background:color-mix(in srgb,var(--pulse-accent) 10%,var(--pulse-background));color:var(--pulse-accent)}
 .badge-action-btn.schedule:hover{background:color-mix(in srgb,var(--pulse-accent) 18%,var(--pulse-background));border-color:var(--pulse-accent)}
+.badge-action-btn.tomorrow{border-color:var(--pulse-border);background:var(--pulse-background);color:var(--pulse-label);font-weight:550}
+.badge-action-btn.tomorrow:hover{background:var(--pulse-hover);color:var(--pulse-foreground);border-color:var(--pulse-accent)}
 
 .board-compose{flex:none;display:flex;flex-direction:column;gap:4px;padding:6px 7px;border:1px solid var(--pulse-separator);border-radius:9px;background:var(--pulse-card)}
 .board-compose-row{display:flex;align-items:center;gap:5px;min-width:0}
@@ -109,11 +111,16 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .board-meta-input{width:76px;flex:0 1 82px;min-width:58px;height:23px;padding:0 6px;border:1px solid var(--pulse-separator);border-radius:5px;background:var(--pulse-background);color:var(--pulse-foreground);font-size:10px}
 .board-meta-select{flex:1 1 90px;width:0;min-width:0;max-width:100%;height:23px;padding:0 5px;border:1px solid var(--pulse-separator);border-radius:5px;background:var(--pulse-background);color:var(--pulse-label);font-size:10px;overflow:hidden;text-overflow:ellipsis}
 
-.board-toolbar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:6px}
-.board-subtabs{display:inline-flex;gap:4px}
-.board-sub-btn{border:1px solid transparent;border-radius:6px;background:transparent;color:var(--pulse-muted);font-size:10px;font-weight:550;padding:3px 8px}
+.board-toolbar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap}
+.board-subtabs{display:inline-flex;gap:3px;flex:none}
+.board-sub-btn{border:1px solid transparent;border-radius:6px;background:transparent;color:var(--pulse-muted);font-size:10px;font-weight:550;padding:3px 7px;white-space:nowrap}
 .board-sub-btn:hover{color:var(--pulse-foreground)}
 .board-sub-btn[aria-pressed=true]{background:var(--pulse-control);border-color:var(--pulse-separator);color:var(--pulse-foreground)}
+.board-search-wrap{position:relative;flex:none;display:flex;align-items:center;width:100%}
+.board-search-input{width:100%;min-width:0;height:23px;padding:0 22px 0 8px;border:1px solid var(--pulse-separator);border-radius:6px;background:var(--pulse-background);color:var(--pulse-foreground);font-size:10px}
+.board-search-input::placeholder{color:var(--pulse-muted)}
+.board-search-clear{position:absolute;right:4px;width:16px;height:16px;display:grid;place-items:center;padding:0;border:0;border-radius:4px;background:transparent;color:var(--pulse-muted);font-size:12px;line-height:1}
+.board-search-clear:hover{background:var(--pulse-hover);color:var(--pulse-foreground)}
 
 .board-filters{flex:none;display:flex;align-items:center;gap:2.5px;flex-wrap:wrap}
 .filter-chip{flex:none;border:1px solid var(--pulse-separator);border-radius:999px;background:transparent;color:var(--pulse-muted);font-size:9.5px;padding:1.5px 5px;line-height:15px;white-space:nowrap}

@@ -1,6 +1,6 @@
 # Antigravity Pulse (Shared Blackboard, Multi-Chat Dispatch, Quota Monitor & Localization)
 
-适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.37.0`）的**右侧原生共享任务黑板（总控跨对话派发）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件，基于 MIT 协议开源。
+适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.39.0`）的**右侧原生共享任务黑板（总控跨对话派发）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件，基于 MIT 协议开源。
 
 ## 核心特性
 
@@ -56,7 +56,7 @@ python3 manage.py status                         # 查看插件与内联注入�
 python3 manage.py todo list                      # 查看未完成待办事项
 python3 manage.py todo add "整理发布说明" --group 发布 --priority high
 python3 manage.py todo done <id>                 # 标记待办完成
-python3 manage.py todo clear-done                # 清理已完成待办
+python3 manage.py todo clear-done --keep-days 7  # 清理 7 天前的历史已完成待办（省略参数则全清）
 python3 manage.py auto-update --force            # 立即手动触发一次自动更新检查与升级
 python3 manage.py disable / enable               # 临时停用 / 重新启用插件
 ./uninstall.sh                                   # 完整卸载插件（Windows 执行 .\uninstall.ps1）

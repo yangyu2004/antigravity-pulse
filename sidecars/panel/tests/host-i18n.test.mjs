@@ -307,3 +307,71 @@ test('host-i18n localizes official 2.34.0 step-plan card, chip & progress update
     globalThis.requestAnimationFrame = prevRaf;
   }
 });
+
+test('host-i18n localizes Antigravity 2.39.0 overview panel, holiday snow controls, /btw model aria & permissions preset', () => {
+  const { FakeElement, FakeText, document, FakeMutationObserver } = makeMiniDom();
+  const prevDoc = globalThis.document;
+  const prevNodeFilter = globalThis.NodeFilter;
+  const prevObserver = globalThis.MutationObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+
+  globalThis.document = document;
+  globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_TEXT: 4 };
+  globalThis.MutationObserver = FakeMutationObserver;
+  globalThis.requestAnimationFrame = fn => { fn(); return 1; };
+
+  try {
+    const overviewBtn = new FakeElement('button', { 'data-testid': 'toggle-overview-panel', 'aria-label': 'Overview' });
+    const overviewTxt = new FakeText('Overview');
+    overviewBtn.append(overviewTxt);
+
+    const custBtn = new FakeElement('button', { 'aria-label': 'Customize Sections' });
+    const snowBtn = new FakeElement('button', { 'data-testid': 'holiday-frost-dismiss-button', 'aria-label': 'Hide Seasonal Touches' });
+    const snowTxt = new FakeText('hide snow');
+    snowBtn.append(snowTxt);
+
+    const modelBtn = new FakeElement('button', {
+      'aria-label': 'Select model, current: Gemini 4 Carbon High. Applies to /btw and messages sent after this turn',
+    });
+    const permBtn = new FakeElement('button', {
+      'aria-label': 'Agent permissions preset: Turbo, Permissions cannot be changed while the agent is running',
+    });
+    const permTxt = new FakeText('Turbo');
+    permBtn.append(permTxt);
+
+    const relSpan = new FakeElement('span');
+    const relTxt = new FakeText('5s ago');
+    relSpan.append(relTxt);
+
+    const turnsSpan = new FakeElement('span');
+    const turnsTxt = new FakeText('11月12日周四, 18:02 – 18:38, 5 turns');
+    turnsSpan.append(turnsTxt);
+
+    document.body.append(overviewBtn, custBtn, snowBtn, modelBtn, permBtn, relSpan, turnsSpan);
+    const tr = createHostTranslator({ enabled: true, language: 'zh-CN' });
+
+    assert.equal(overviewBtn.getAttribute('aria-label'), '概览');
+    assert.equal(overviewTxt.nodeValue, '概览');
+    assert.equal(custBtn.getAttribute('aria-label'), '自定义分区');
+    assert.equal(snowBtn.getAttribute('aria-label'), '隐藏节日特效');
+    assert.equal(snowTxt.nodeValue, '隐藏雪花');
+    assert.equal(modelBtn.getAttribute('aria-label'), '选择模型，当前：Gemini 4 Carbon High（适用于 /btw 及本轮之后发送的消息）');
+    assert.equal(permBtn.getAttribute('aria-label'), '智能体权限预设：极速（智能体运行期间无法更改权限）');
+    assert.equal(permTxt.nodeValue, '极速');
+    assert.equal(relTxt.nodeValue, '5 秒前');
+    assert.equal(turnsTxt.nodeValue, '11月12日周四, 18:02 – 18:38，5 轮对话');
+
+    tr.setConfig({ enabled: true, language: 'zh-TW' });
+    assert.equal(custBtn.getAttribute('aria-label'), '自定義分區');
+    assert.equal(permTxt.nodeValue, '極速');
+
+    tr.dispose();
+    assert.equal(snowTxt.nodeValue, 'hide snow');
+    assert.equal(permTxt.nodeValue, 'Turbo');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.NodeFilter = prevNodeFilter;
+    globalThis.MutationObserver = prevObserver;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});

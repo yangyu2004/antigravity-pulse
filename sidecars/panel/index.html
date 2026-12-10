@@ -6,10 +6,10 @@
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <title>Antigravity Pulse</title>
-  <link rel="stylesheet" href="/theme.css?v=board-v2">
-  <link rel="stylesheet" href="/styles.css?v=board-v2">
+  <link rel="stylesheet" href="/theme.css?v=board-v3">
+  <link rel="stylesheet" href="/styles.css?v=board-v3">
   <script src="/preload.js"></script>
-  <script defer src="/app.js?v=board-v2"></script>
+  <script defer src="/app.js?v=board-v3"></script>
 </head>
 <body>
   <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -59,6 +59,7 @@
         </div>
         <div class="coord-actions">
           <select class="coord-select" id="coord-select" aria-label="Select coordinator conversation"></select>
+          <button type="button" class="pill-btn accent" id="coord-suggest-btn" hidden></button>
           <button type="button" class="pill-btn accent" id="coord-pin-btn" data-i18n="boardSetCurrentCoord" hidden>设为当前对话</button>
           <button type="button" class="pill-btn" id="coord-jump-btn" data-i18n="boardJumpCoord" hidden>跳转</button>
           <button type="button" class="pill-btn" id="coord-digest-btn" data-i18n="boardSendDigest" hidden>同步摘要给总控</button>
@@ -103,6 +104,11 @@
           <button type="button" class="board-sub-btn" id="board-sub-feed" data-board-sub="feed" aria-pressed="false">黑板动态 (0)</button>
         </div>
         <button type="button" class="pill-btn subtle" id="board-clear-done-btn" data-i18n="todoClearDone" hidden>清理已完成</button>
+      </div>
+
+      <div class="board-search-wrap" id="board-search-wrap">
+        <input type="text" class="board-search-input" id="board-search-input" maxlength="60" data-i18n-placeholder="boardSearchPlaceholder" placeholder="搜索任务 / 分组 / 汇报…">
+        <button type="button" class="board-search-clear" id="board-search-clear" data-i18n-aria="dueClearBtn" aria-label="Clear search" hidden>×</button>
       </div>
 
       <div class="board-filters" id="board-status-filters">

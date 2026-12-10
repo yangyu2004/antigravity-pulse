@@ -68,8 +68,13 @@ const metrics = async input => {
   const base=await store.snapshot(input);if(input?.usageSync===true)void usage.sync(true);
   if(s.autoChineseTitle!==false)titleRenamer.maybeSync(input?.conversationId);
   if(base?.speed?.status==='CASCADE_RUN_STATUS_RUNNING')activeTurnAt=Date.now();
-  const todosPayload=input?.omitTodos===true?undefined:compactTodosForMetrics(await todoStore.snapshot());
-  return {...base,...(todosPayload!==undefined?{todos:todosPayload}:{}),hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
+  let todosExtra={};
+  if(input?.omitTodos!==true){
+    const rawTodos=await todoStore.snapshot();
+    const revMatch=!rawTodos?.error&&Number.isSafeInteger(input?.todosRevision)&&rawTodos?.revision===input.todosRevision&&(!rawTodos?.today||rawTodos.today===input?.todosToday);
+    todosExtra=revMatch?{todosUnchanged:true}:{todos:compactTodosForMetrics(rawTodos)};
+  }
+  return {...base,...todosExtra,hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
 };
 const usageSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','usage-ui.cjs'),'utf8');return `window.__agPulseUsageFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
 const updateSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','update-ui.cjs'),'utf8');return `window.__agPulseUpdateFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};

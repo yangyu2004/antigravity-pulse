@@ -387,3 +387,118 @@ test('TodoStore dueDate scheduling, overdue counts, midnight rollover cache inva
   assert.equal(view.items.find(i => i.id === idOld2).dueDate, '2026-12-04');
   assert.equal(view.overdueCount, 0);
 });
+
+test('TodoStore separates active vs done groups, evicts oldest done items past 300, and supports selective clearCompleted', async t => {
+  const dir = await makeTempDir(t);
+  const file = join(dir, 'todos.json');
+  let clock = new Date(2026, 11, 10, 12, 0, 0).getTime();
+  const store = new TodoStore({ file, now: () => clock });
+
+  // Active group vs completed-only ("zombie") group
+  await store.apply({ action: 'add', title: '活跃任务', group: '神笔运维' });
+  const addedDone = await store.apply({ action: 'add', title: '历史已完成', group: '历史遗留核对' });
+  const doneId = addedDone.items.find(i => i.title === '历史已完成').id;
+  let view = await store.apply({ action: 'toggle', id: doneId });
+  assert.deepEqual(view.groups, ['神笔运维'], 'Completed-only groups must not clutter active group pills');
+  assert.deepEqual(view.doneGroups, ['历史遗留核对']);
+  assert.deepEqual(view.allGroups, ['神笔运维', '历史遗留核对']);
+
+  // Seed 120 done items (older timestamps) + 180 active items = 300 total items
+  const seeded = [];
+  for (let i = 0; i < 120; i++) {
+    const ts = new Date(2026, 11, 1, 0, 0, i).toISOString();
+    seeded.push({
+      id: `done${String(i).padStart(4, '0')}`,
+      title: `已完成 ${i}`,
+      done: true,
+      status: 'done',
+      priority: 'normal',
+      group: '归档组',
+      note: '',
+      dueDate: '2026-12-01',
+      source: 'manual',
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: ts,
+    });
+  }
+  for (let i = 0; i < 180; i++) {
+    const ts = new Date(2026, 11, 10, 8, 0, i % 60).toISOString();
+    seeded.push({
+      id: `actv${String(i).padStart(4, '0')}`,
+      title: `活跃 ${i}`,
+      done: false,
+      status: 'todo',
+      priority: 'normal',
+      group: '活跃组',
+      note: '',
+      dueDate: '2026-12-10',
+      source: 'manual',
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: null,
+    });
+  }
+  await writeFile(file, JSON.stringify({ schema: 1, revision: 10, updatedAt: new Date(clock).toISOString(), items: seeded }), 'utf8');
+
+  // Adding a 301st item must evict the oldest done item (done0000) rather than failing
+  view = await store.apply({ action: 'add', title: '第 181 条活跃任务', group: '活跃组' });
+  assert.equal(view.items.length, 300);
+  assert.equal(view.activeCount, 181);
+  assert.equal(view.doneCount, 119);
+  assert.equal(view.items.some(i => i.id === 'done0000'), false, 'Oldest completed item must be evicted first');
+  assert.equal(view.items.some(i => i.id === 'done0001'), true);
+
+  //Selective clearCompleted with keepDays: add a recently completed item today, clear items older than 3 days
+  const recentAdd = await store.apply({ action: 'add', title: '今天刚完成', group: '今日组' });
+  const recentId = recentAdd.items.find(i => i.title === '今天刚完成').id;
+  await store.apply({ action: 'toggle', id: recentId });
+  view = await store.apply({ action: 'clearCompleted', keepDays: 3 });
+  assert.equal(view.doneCount, 1, 'Only today completed item survives keepDays=3');
+  assert.equal(view.items.some(i => i.id === recentId), true);
+
+  // Enforcing MAX_ACTIVE_ITEMS = 200 when active tasks hit 200
+  for (let i = view.activeCount; i < 200; i++) {
+    await store.apply({ action: 'add', title: `补满活跃 ${i}` });
+  }
+  await assert.rejects(() => store.apply({ action: 'add', title: '超出200活跃上限' }), /Todo list is full/);
+});
+
+test('RuntimeUi passes todosRevision and todosToday through validatedInput for delta-polling', async () => {
+  let receivedInput = null;
+  let lastPayload = null;
+  class FakeConn {
+    constructor(opts) { this.opts = opts; }
+    async open() { return this; }
+    async command(method, params = {}) {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Runtime.enable') this.opts.onEvent({ method: 'Runtime.executionContextCreated', params: { context: { id: 7, origin: 'https://127.0.0.1:5000', auxData: { isDefault: true, frameId: 'main' } } } });
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's1' };
+      if (method === 'Runtime.evaluate' && params.expression?.includes('__agPulseRuntimeBridge')) lastPayload = params.expression;
+      return {};
+    }
+    close() {}
+  }
+  let conn;
+  const ui = new RuntimeUi({
+    snapshot: async input => { receivedInput = input; return { connection: 'live', groups: [], speed: null, todosUnchanged: input.todosRevision === 42 && input.todosToday === '2026-12-10' }; },
+    source: 'widget',
+    discover: async () => [{ type: 'page', url: 'https://127.0.0.1:5000/c/chat', webSocketDebuggerUrl: 'ws://127.0.0.1:9123/devtools/page/one' }],
+    enabled: async () => true,
+    connect: (_, opts) => { conn = new FakeConn(opts); return conn; },
+  });
+  await ui.tick();
+  await ui.event(conn, {
+    method: 'Runtime.bindingCalled',
+    params: {
+      name: ui.binding,
+      executionContextId: 7,
+      payload: JSON.stringify({ id: 5, type: 'metrics', input: { todosRevision: 42, todosToday: '2026-12-10', bogusField: 'dropped' } }),
+    },
+  });
+  assert.equal(receivedInput.todosRevision, 42);
+  assert.equal(receivedInput.todosToday, '2026-12-10');
+  assert.equal(Object.hasOwn(receivedInput, 'bogusField'), false);
+  assert.match(lastPayload, /"todosUnchanged":true/);
+  await ui.stop();
+});

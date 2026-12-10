@@ -21,4 +21,4 @@ trigger: always_on
     - 仅指派暂不发消息：`$CLI assign <id> --to <conversation_id>`
   - **执行对话回报进展 / 阻塞 / 完工并唤醒总控**：
     - `$CLI report <id> --status done|review|blocked|in_progress --message "<简短结果>" --notify-coordinator`
-  - **快捷勾选与清理**：`done <id>`、`undone <id>`、`remove <id>`、`clear-done`。
+  - **快捷勾选与清理**：`done <id>`、`undone <id>`、`remove <id>`、`clear-done`（支持 `--keep-days 7` 或 `--before YYYY-MM-DD` 仅清理历史已完成项；满 300 条时也会自动滚动淘汰最早已完成项）。

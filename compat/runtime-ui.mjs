@@ -34,6 +34,8 @@ export function validatedInput(value) {
   // Historical usage import is an explicit, user-visible action. It must not
   // be started by the high-frequency inline metrics poll.
   if (value.usageSync === true) result.usageSync = true;
+  if (Number.isSafeInteger(value.todosRevision) && value.todosRevision >= 0) result.todosRevision = value.todosRevision;
+  if (typeof value.todosToday === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.todosToday)) result.todosToday = value.todosToday;
   if (Array.isArray(value.extraConversationIds)) {
     const extra = value.extraConversationIds
       .filter(id => typeof id === 'string' && GUID.test(id))

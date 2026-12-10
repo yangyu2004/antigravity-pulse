@@ -177,7 +177,7 @@ module.exports = function installAgPulseInlineWidget() {
     const row=next.row.getBoundingClientRect(),target=next.rect;
     let left=Math.max(row.left,composer.anchor?.getBoundingClientRect().right||0),right=Math.min(row.right,innerWidth);
     for(const control of document.querySelectorAll('button,[role="button"],a[href],input,select')){
-      if(control===next.model||next.model?.contains(control)||control.contains(next.model))continue;
+      if(control===next.model||next.model?.contains(control)||control.contains(next.model)||control.closest?.('[data-testid^="holiday-"]'))continue;
       const r=control.getBoundingClientRect();
       if(r.width<=0||r.height<=0||Math.min(target.bottom,r.bottom)-Math.max(target.top,r.top)<=1)continue;
       if(control.closest('[hidden],[inert]')||getComputedStyle(control).visibility==='hidden')continue;
@@ -259,6 +259,7 @@ module.exports = function installAgPulseInlineWidget() {
       if(!nativeComfortable())return false;
       if(composer.kind==='subagent'&&intersects(composer.anchor.getBoundingClientRect()))return false;
       for(const control of document.querySelectorAll('button,[role="button"],a[href],input,select,[contenteditable="true"]')){
+        if(control.closest?.('[data-testid^="holiday-"]'))continue;
         const other=control.getBoundingClientRect();
         if(other.width<=0||other.height<=0||!intersects(other))continue;
         if(control.closest('[hidden],[inert]')||getComputedStyle(control).visibility==='hidden')continue;
@@ -1214,7 +1215,10 @@ module.exports = function installAgPulseInlineWidget() {
     const doneCount=Number.isSafeInteger(todos.doneCount)?todos.doneCount:items.filter(i=>i.done).length;
     const overdueCount=Number.isSafeInteger(todos.overdueCount)?todos.overdueCount:items.filter(i=>!i.done&&i.dueDate&&i.dueDate<localToday).length;
     const aiCount=Number.isSafeInteger(todos.aiCount)?todos.aiCount:items.filter(i=>i.source==='ai').length;
-    const groups=Array.isArray(todos.groups)?todos.groups:[...new Set(items.map(i=>i.group).filter(Boolean))];
+    const activeGroups=Array.isArray(todos.groups)?todos.groups:[...new Set(items.filter(i=>!i.done&&i.group).map(i=>i.group))];
+    const doneGroups=Array.isArray(todos.doneGroups)?todos.doneGroups:[...new Set(items.filter(i=>i.done&&i.group).map(i=>i.group))];
+    const allGroups=Array.isArray(todos.allGroups)?todos.allGroups:[...new Set([...activeGroups,...doneGroups])];
+    const groups=todoFilter==='done'?doneGroups:(todoFilter==='all'?allGroups:activeGroups);
     const hasHigh=items.some(i=>!i.done&&i.priority==='high');
     const summaryText=t('todoSummary',{active:activeCount,done:doneCount})+(overdueCount>0?` · ${t('todoOverdueChip',{n:overdueCount})}`:'');
     if(chip){
@@ -1234,10 +1238,10 @@ module.exports = function installAgPulseInlineWidget() {
     }
     const dl=$('todo-group-datalist');
     if(dl){
-      const dlSig=groups.join('\u0001');
+      const dlSig=allGroups.join('\u0001');
       if(dl.dataset.sig!==dlSig){
         dl.dataset.sig=dlSig;
-        setMarkup(dl,groups.map(g=>`<option value="${escHtml(g)}"></option>`).join(''));
+        setMarkup(dl,allGroups.map(g=>`<option value="${escHtml(g)}"></option>`).join(''));
       }
     }
     const activeGroupName=todoGroupFilter.startsWith('group:')?todoGroupFilter.slice(6):null;
@@ -1493,8 +1497,10 @@ module.exports = function installAgPulseInlineWidget() {
     const epoch=requestEpoch;
     const current=()=>!disposed&&epoch===requestEpoch&&node?.isConnected&&conversation===conversationId()&&conversation===lastConversation;
     pending=true;lastFetch=Date.now();
+    const prevRev=!force&&data?.todos&&!data.todos.error&&Number.isSafeInteger(data.todos.revision)?data.todos.revision:undefined;
+    const prevToday=prevRev!==undefined&&typeof data.todos.today==='string'?data.todos.today:undefined;
     refreshRequest=(async()=>{
-      try{const result=await window.agPulseHost.getMetrics({conversationId:conversation,force,...(syncUsage?{usageSync:true}:{})});if(!current())return;if(node)node.style.visibility='visible';if(!conversation||result.speed&&result.speed.conversationId!==conversation)result.speed=null;const prevTodos=data?.todos;if(prevTodos&&result.todos&&!result.todos.error&&Number.isSafeInteger(prevTodos.revision)&&Number.isSafeInteger(result.todos.revision)&&result.todos.revision<prevTodos.revision){result.todos=prevTodos;}else if(prevTodos&&result.todos===undefined&&result.enabled!==false&&result.connection==='offline'){result.todos=prevTodos;}data=result;if(result.preferences){syncGuide(result.preferences);preferences.sync(result.preferences);guideReady=!preferences.error;}if(Object.hasOwn(result,'theme'))themeController?.setHostTheme(result.theme);render();}
+      try{const result=await window.agPulseHost.getMetrics({conversationId:conversation,force,...(syncUsage?{usageSync:true}:{}),...(prevRev!==undefined?{todosRevision:prevRev}:{}),...(prevToday?{todosToday:prevToday}:{})});if(!current())return;if(node)node.style.visibility='visible';if(!conversation||result.speed&&result.speed.conversationId!==conversation)result.speed=null;const prevTodos=data?.todos;if(result.todosUnchanged===true&&prevTodos){result.todos=prevTodos;}else if(prevTodos&&result.todos&&!result.todos.error&&Number.isSafeInteger(prevTodos.revision)&&Number.isSafeInteger(result.todos.revision)&&result.todos.revision<prevTodos.revision){result.todos=prevTodos;}else if(prevTodos&&result.todos===undefined&&result.enabled!==false&&result.connection==='offline'){result.todos=prevTodos;}data=result;if(result.preferences){syncGuide(result.preferences);preferences.sync(result.preferences);guideReady=!preferences.error;}if(Object.hasOwn(result,'theme'))themeController?.setHostTheme(result.theme);render();}
       catch{if(current()&&data){data.connection='stale';data.error=t('reconnecting');render();}}
       finally{if(epoch===requestEpoch){pending=false;refreshRequest=null;}}
     })();
