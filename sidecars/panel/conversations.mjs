@@ -3,7 +3,7 @@ import { request } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { endpointFromEnv } from './client.mjs';
-import { diffCalendarDays, localDateString } from '../../compat/todos.mjs';
+import { diffCalendarDays, localDateString, MAX_ACTIVE_ITEMS } from '../../compat/todos.mjs';
 
 const execFileAsync = promisify(execFile);
 const CONV_SERVICE = '/product.v1.ConversationService/';
@@ -40,6 +40,8 @@ const SAFE_BOARD_ERRORS = new Set([
   'Board payload too large',
   'Todo ID is required',
   'Todo item not found',
+  'Todo changed',
+  'Todo list is full',
   'Invalid conversation ID',
   'Target conversation or new title is required',
   'Specify only one of target conversation or new title',
@@ -378,6 +380,10 @@ export class ConversationBroker {
     const snap = await todoStore.get();
     const item = snap.items.find(entry => entry.id === todoId);
     if (!item) throw new Error('Todo item not found');
+    if ((Object.hasOwn(input, 'expectedAssignee') && input.expectedAssignee !== item.assigneeConversationId) ||
+        (Object.hasOwn(input, 'expectedUpdatedAt') && input.expectedUpdatedAt !== item.updatedAt) ||
+        (Object.hasOwn(input, 'expectedStatus') && input.expectedStatus !== item.status)) throw new Error('Todo changed');
+    if (item.done && snap.activeCount >= MAX_ACTIVE_ITEMS) throw new Error('Todo list is full');
 
     const rawTarget = typeof input.targetConversationId === 'string' ? input.targetConversationId.trim() : '';
     const newTitle = cleanText(input.newTitle || '', 80);
@@ -404,6 +410,13 @@ export class ConversationBroker {
       targetId = normalizeConvId(rawTarget);
       if (!targetId) throw new Error('Invalid conversation ID');
       const meta = await this.getConversation(targetId);
+      const latest = await todoStore.get();
+      const live = latest.items.find(entry => entry.id === todoId);
+      if (!live || live.updatedAt !== item.updatedAt || live.status !== item.status ||
+          live.assigneeConversationId !== item.assigneeConversationId || live.dispatchCount !== item.dispatchCount) {
+        throw new Error('Todo changed');
+      }
+      if (live.done && latest.activeCount >= MAX_ACTIVE_ITEMS) throw new Error('Todo list is full');
       targetTitle = cleanText(input.targetTitle || '', 80) || meta?.title || '';
       await this.sendMessage({
         conversationId: targetId,
@@ -415,6 +428,7 @@ export class ConversationBroker {
 
     const todos = await todoStore.apply({
       action: 'recordDispatch',
+      beforeDispatch: item,
       id: item.id,
       assigneeConversationId: targetId,
       assigneeTitle: targetTitle,

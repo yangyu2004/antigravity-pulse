@@ -71,8 +71,7 @@ try {
           note:await scope.locator('#cache-note').textContent()}));throw error;
       }
       await expectText('cache-coverage','117,270 tok');
-      if(inline)await scope.locator('[data-card=cache]').hover();
-      else await scope.locator('[data-card=cache]').click();
+      await scope.locator('[data-card=cache]').click();
       await scope.locator('#cache-card').waitFor({state:'visible'});
       assert.equal(await scope.locator('#cache-note').isVisible(),false,'Compact cards do not display calculation/coverage explanations');
       assert.equal((await scope.locator('#cache-card').textContent()).includes('≥'),false,'Readable token counters have no repeated inequality prefixes');

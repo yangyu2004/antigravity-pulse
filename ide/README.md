@@ -10,7 +10,7 @@ implemented. The desktop App and CLI retain their separate installers.
 - Narrow Agent composer: three interactive speed, cache and context icons.
 - Wide composer: numeric summaries appear when space permits.
 - Too little space for even three icons: release the space to native controls.
-- Hover or click for throughput, token/cache breakdown, context and account quotas.
+- Click a metric to pin its details. Click outside the card or press Escape to close it.
   English / 简体中文 choices stay at the bottom of context details.
 - Live statistics come from the IDE's main language server. Autocomplete, desktop
   and other-profile servers are excluded. Tool follow-up requests sharing an
@@ -35,8 +35,8 @@ implemented. The desktop App and CLI retain their separate installers.
 - The cache card uses the same two-column Today / This month summary as desktop.
   First opening explains data import, local coverage and storage. **Got it** saves
   acknowledgment independently of language; changes to language/theme do not
-  replay a completed introduction. Returning from the window does not pin the
-  hover card with pointer focus; keyboard focus remains operable.
+  replay a completed introduction. Closing the window returns focus to the
+  cache button. Press Enter to reopen its card.
 
 ## Install a downloaded VSIX
 

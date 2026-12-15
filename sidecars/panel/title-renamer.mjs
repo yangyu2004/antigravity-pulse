@@ -142,6 +142,12 @@ export class TitleRenamer {
       const currentTitle = String(meta?.summary || '').trim();
       const modMs = meta?.lastModifiedTime ? (Date.parse(meta.lastModifiedTime) || 0) : 0;
       const watermark = Math.max(now, modMs);
+      if (!record?.skippedHistorical && !record?.provisional && currentTitle !== LEGACY_PLACEHOLDER_TITLE && modMs > 0 && modMs < state.installedAtMs) {
+        state.renamed[id] = { locked: true, skippedHistorical: true };
+        dirty = true;
+        continue;
+      }
+
       if (record?.locked) {
         // 旧版本把宿主写入的整段提问原样锁定了；只修这种原文堆砌标题，用户手动起的短标题不动
         if (!record.skippedHistorical && !record.compacted && record.title && await this.isRawPromptTitle(id, currentTitle || record.title)) {
@@ -167,12 +173,6 @@ export class TitleRenamer {
         continue;
       }
 
-      if (!record?.provisional && currentTitle !== LEGACY_PLACEHOLDER_TITLE && modMs > 0 && modMs < state.installedAtMs) {
-        state.renamed[id] = { locked: true, skippedHistorical: true };
-        dirty = true;
-        continue;
-      }
-
       const changed = await this.renameIfChineseConversation(id, record, state, watermark, currentTitle);
       if (changed) dirty = true;
     }
@@ -184,6 +184,7 @@ export class TitleRenamer {
     const chars = Array.from(String(title || '').trim());
     if (chars.length < RAW_TITLE_MIN_CHARS) return false;
     const info = await this.readFirstPrompts(join(this.brainRoot, id, '.system_generated', 'logs', 'transcript.jsonl'));
+    if (info?.firstCreatedAtMs > 0 && info.firstCreatedAtMs < this.state?.installedAtMs) return false;
     const first = info?.userPrompts?.[0];
     if (!first) return false;
     const norm = v => String(v).replace(/[\s，,]+/g, '');

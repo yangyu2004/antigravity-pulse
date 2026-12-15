@@ -43,6 +43,8 @@ try{
  assert.equal(await page.locator('#transcript-details,#context-host-limit,#context-provider-limit,#context-compaction-limit,#context-note').count(),0);
  const stable=await page.evaluate(async()=>{
    const root=document.getElementById('ag-pulse-status-bar').shadowRoot,card=root.getElementById('context-card');
+   // Measure the steady layout, not the opening transform.
+   await Promise.allSettled(card.getAnimations().map(animation=>animation.finished));
    card.scrollTop=80;const scroll=card.scrollTop,rect=card.getBoundingClientRect().toJSON(),requests=metricsRequests.length;
    const changes=[],samples=[];const observer=new MutationObserver(records=>{for(const record of records){const id=record.target.id;if(!['five-countdown','week-countdown','five-timer','week-timer'].includes(id))changes.push({id,attribute:record.attributeName,type:record.type});}});
    observer.observe(root,{subtree:true,childList:true,attributes:true});

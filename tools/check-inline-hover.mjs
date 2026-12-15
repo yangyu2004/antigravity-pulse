@@ -46,48 +46,46 @@ async function check(name,run,{realTimers=false}={}){
 }
 try{
   browser=await chromium.launch(process.platform==='win32'&&!process.env.CI?{channel:'msedge',headless:true}:{headless:true});
-  await check('cold hover waits exactly 250ms',async page=>{
-    await chip(page,'speed').hover();assert.equal(await card(page,'speed').isVisible(),false);
-    await page.clock.runFor(249);assert.equal(await card(page,'speed').isVisible(),false);
-    await page.clock.runFor(1);assert.equal(await card(page,'speed').isVisible(),true);
+  await check('hover alone never opens a card',async page=>{
+    for(const name of ['speed','cache','context']){
+      await chip(page,name).hover();await page.clock.runFor(500);
+      assert.equal(await card(page,name).isVisible(),false);
+    }
   });
-  await check('leaving before the delay cancels opening',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
-    await outside(page);await page.clock.runFor(500);assert.equal(await card(page,'speed').isVisible(),false);
+  await check('click pins a card across pointer movement and a second click closes it',async page=>{
+    await chip(page,'speed').click();await outside(page);await page.clock.runFor(500);
+    assert.equal(await card(page,'speed').isVisible(),true);
+    await chip(page,'cache').hover();await page.clock.runFor(500);
+    assert.equal(await card(page,'speed').isVisible(),true);
+    assert.equal(await card(page,'cache').isVisible(),false);
+    await chip(page,'cache').click();
+    assert.equal(await card(page,'speed').isVisible(),false);
+    assert.equal(await card(page,'cache').isVisible(),true);
+    await chip(page,'cache').click();assert.equal(await card(page,'cache').isVisible(),false);
   });
-  await check('switching cold chips cancels the previous timer',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
-    await chip(page,'cache').hover();await page.clock.runFor(150);
-    assert.equal(await card(page,'speed').isVisible(),false);assert.equal(await card(page,'cache').isVisible(),false);
-    await page.clock.runFor(100);assert.equal(await card(page,'cache').isVisible(),true);
+  for(const key of ['Enter','Space'])await check(key+' opens the focused chip and Escape closes it',async page=>{
+    await chip(page,'context').focus();await page.keyboard.press(key);
+    assert.equal(await card(page,'context').isVisible(),true);
+    assert.equal(await chip(page,'context').getAttribute('aria-expanded'),'true');
+    await page.keyboard.press('Escape');assert.equal(await card(page,'context').isVisible(),false);
+    assert.equal(await chip(page,'context').getAttribute('aria-expanded'),'false');
   });
-  await check('warm switching and chip/card crossings remain immediate and stable',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(250);
-    await chip(page,'cache').hover();assert.equal(await card(page,'cache').isVisible(),true);assert.equal(await card(page,'speed').isVisible(),false);
-    await card(page,'cache').hover();await page.clock.runFor(500);assert.equal(await card(page,'cache').isVisible(),true);
-    await chip(page,'context').hover();assert.equal(await card(page,'context').isVisible(),true);
-    await outside(page);await page.clock.runFor(119);assert.equal(await card(page,'context').isVisible(),true);
-    await page.clock.runFor(1);assert.equal(await card(page,'context').isVisible(),false);
+  await check('outside click dismisses the pinned card',async page=>{
+    await chip(page,'speed').click();await page.mouse.click(10,700);
+    assert.equal(await card(page,'speed').isVisible(),false);
   });
-  for(const elapsed of [349,350,400])await check(`warm window expires 350ms after leaving (${elapsed}ms)`,async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(250);
-    await outside(page);await page.clock.runFor(elapsed);await chip(page,'context').hover();
-    assert.equal(await card(page,'context').isVisible(),elapsed<350);
-    if(elapsed>=350){await page.clock.runFor(249);assert.equal(await card(page,'context').isVisible(),false);await page.clock.runFor(1);assert.equal(await card(page,'context').isVisible(),true);}
+  await check('inside clicks stay pinned and the host editor can consume outside clicks',async page=>{
+    const editor=page.locator('.editor');
+    await editor.evaluate(el=>el.addEventListener('pointerdown',e=>e.stopPropagation()));
+    await chip(page,'speed').click();await page.clock.runFor(500);
+    await card(page,'speed').locator('.heading').click();
+    assert.equal(await card(page,'speed').isVisible(),true);
+    await editor.click({position:{x:10,y:10}});
+    assert.equal(await card(page,'speed').isVisible(),false);
+    assert.equal(await editor.evaluate(el=>document.activeElement===el),true);
   });
-  await check('click and keyboard focus bypass the delay',async page=>{
-    await chip(page,'speed').click();assert.equal(await card(page,'speed').isVisible(),true);
-    await page.keyboard.press('Escape');assert.equal(await card(page,'speed').isVisible(),false);
-    await chip(page,'context').focus();assert.equal(await card(page,'context').isVisible(),true);
-  });
-  for(const dismissal of ['Escape','outside click'])await check(`${dismissal} resets warm state`,async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(250);
-    if(dismissal==='Escape')await page.keyboard.press('Escape');else await page.mouse.click(10,700);
-    await chip(page,'context').hover();assert.equal(await card(page,'context').isVisible(),false);
-    await page.clock.runFor(250);assert.equal(await card(page,'context').isVisible(),true);
-  });
-  await check('blocked layout cancels a pending popup',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
+  await check('blocked layout closes a pinned card',async page=>{
+    await chip(page,'speed').click();await page.clock.runFor(100);
     const width=await host(page).evaluate(node=>{
       node.style.flex='0 0 40px';node.style.maxWidth='40px';
       const width=node.getBoundingClientRect().width;
@@ -100,31 +98,29 @@ try{
     await page.clock.runFor(16);assert.equal(await host(page).getAttribute('data-layout'),'blocked');
     await page.clock.runFor(500);assert.equal(await host(page).getAttribute('data-layout'),'blocked');assert.equal(await card(page,'speed').isVisible(),false);
   });
-  await check('navigation rejects an old pending popup before the next heartbeat',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
+  await check('navigation clears the previous conversation card',async page=>{
+    await chip(page,'speed').click();await page.clock.runFor(100);
     await page.evaluate(()=>history.pushState({},'', '/c/22222222-2222-2222-2222-222222222222'));
-    await page.clock.runFor(150);assert.equal(await card(page,'speed').isVisible(),false);
+    await page.clock.runFor(1500);assert.equal(await card(page,'speed').isVisible(),false);
   });
-  await check('detached composer cancels pending work and recovers after remount',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
+  await check('detached composer closes the pinned card and recovers after remount',async page=>{
+    await chip(page,'speed').click();await page.clock.runFor(100);
     await page.evaluate(()=>{window.savedComposer=document.querySelector('.rounded-composer');window.savedComposer.remove();});
     await page.clock.runFor(500);assert.equal(await host(page).count(),0);
-    // Restoring a control under a stationary pointer can legitimately emit a
-    // new pointerenter. Isolate cancellation of the removed control's timer.
     await outside(page);
     await page.evaluate(()=>document.body.append(window.savedComposer));await page.clock.runFor(1000);
     assert.equal(await host(page).count(),1);assert.equal(await card(page,'speed').isVisible(),false);
     await outside(page);
     await chip(page,'speed').hover();assert.equal(await card(page,'speed').isVisible(),false);
-    await page.clock.runFor(250);assert.equal(await card(page,'speed').isVisible(),true);
+    await chip(page,'speed').click();assert.equal(await card(page,'speed').isVisible(),true);
   });
-  await check('replacement editor does not inherit a pending hover',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
+  await check('replacement editor does not inherit a pinned card',async page=>{
+    await chip(page,'speed').click();await page.clock.runFor(100);
     await page.evaluate(()=>{const editor=document.querySelector('.editor');editor.replaceWith(editor.cloneNode(true));});
     await page.clock.runFor(500);assert.equal(await card(page,'speed').isVisible(),false);
   });
-  await check('disposal cancels pending work',async page=>{
-    await chip(page,'speed').hover();await page.clock.runFor(100);
+  await check('disposal closes the pinned card',async page=>{
+    await chip(page,'speed').click();await page.clock.runFor(100);
     await page.evaluate(()=>window.__agPulseDispose());await page.clock.runFor(500);assert.equal(await host(page).count(),0);
   });
   await check('detachment with native browser timers has no popover exception',async page=>{

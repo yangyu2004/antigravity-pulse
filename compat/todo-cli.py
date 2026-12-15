@@ -506,6 +506,15 @@ def _bump_and_save(path: Path, doc):
     return doc
 
 
+def _can_reopen(doc):
+    return sum(not item['done'] for item in doc['items']) < MAX_ACTIVE_ITEMS
+
+
+def _check_reopen(doc, item, status):
+    if item['done'] and status != 'done' and not _can_reopen(doc):
+        raise RuntimeError(f'Todo list is full ({MAX_ACTIVE_ITEMS} active items max)')
+
+
 def _ensure_capacity_for_new_item(doc, is_new_active=True):
     if is_new_active:
         active_count = sum(1 for x in doc['items'] if not x.get('done'))
@@ -1008,6 +1017,7 @@ def cmd_assign(path: Path, args):
         item['assigneeConversationId'] = assignee_id
         item['assigneeTitle'] = assignee_title
         if args.status in VALID_STATUSES:
+            _check_reopen(doc, item, args.status)
             item['status'] = args.status
             item['done'] = args.status == 'done'
             item['completedAt'] = now_iso if item['done'] else None
@@ -1057,12 +1067,14 @@ def cmd_dispatch(path: Path, args):
         coordinator = doc['coordinator']
         if args.id:
             found = _find_by_id_or_prefix(doc['items'], args.id)
+            if not args.dry_run:
+                _check_reopen(doc, found, 'in_progress')
             item = dict(found)
             if args.due is not None:
                 item['dueDate'] = due_date
                 if not args.dry_run and found.get('dueDate') != due_date:
                     found['dueDate'] = due_date
-                    found['updatedAt'] = _now_iso()
+                    item['updatedAt'] = found['updatedAt'] = _now_iso()
                     _bump_and_save(path, doc)
         else:
             title = _clean_text(args.title or '', MAX_TITLE_LEN)
@@ -1103,6 +1115,12 @@ def cmd_dispatch(path: Path, args):
 
     if args.to:
         target_title = _clean_text(args.assignee_title or '', MAX_ASSIGNEE_TITLE_LEN) or _try_resolve_conv_title(target_id)
+        # Title lookup can block. Check the task again before sending without holding the lock over RPC.
+        with _file_lock(path):
+            current = _read_doc(path)
+            if next((i for i in current['items'] if i['id'] == item['id']), None) != item:
+                raise RuntimeError('Todo changed, review it before dispatching again')
+            _check_reopen(current, item, 'in_progress')
         _send_agentapi_message(target_id, brief, title=f"[黑板任务] {item['title']}")
     else:
         req_body = {
@@ -1125,13 +1143,14 @@ def cmd_dispatch(path: Path, args):
         doc = _read_doc(path)
         live_item = _find_by_id_or_prefix(doc['items'], item['id'])
         now_iso = _now_iso()
-        same_assignee = live_item.get('assigneeConversationId') == target_id
-        live_item['assigneeConversationId'] = target_id
-        if target_title or not same_assignee:
-            live_item['assigneeTitle'] = target_title
-        live_item['status'] = 'in_progress'
-        live_item['done'] = False
-        live_item['completedAt'] = None
+        # Preserve a concurrent report or reassignment, but still record delivery.
+        if live_item == item and (not live_item['done'] or _can_reopen(doc)):
+            if target_title or live_item['assigneeConversationId'] != target_id:
+                live_item['assigneeTitle'] = target_title
+            live_item['assigneeConversationId'] = target_id
+            live_item['status'] = 'in_progress'
+            live_item['done'] = False
+            live_item['completedAt'] = None
         live_item['dispatchedAt'] = now_iso
         live_item['dispatchCount'] = int(live_item.get('dispatchCount') or 0) + 1
         live_item['updatedAt'] = now_iso
@@ -1143,9 +1162,9 @@ def cmd_dispatch(path: Path, args):
             todoTitle=live_item['title'],
             fromConversationId=from_conv or doc['coordinator'].get('conversationId'),
             toConversationId=target_id,
-            toTitle=live_item['assigneeTitle'],
-            status='in_progress',
-            message=instruction or f"Dispatched to {live_item['assigneeTitle'] or target_id[:8]}",
+            toTitle=target_title,
+            status=live_item['status'],
+            message=instruction or f"Dispatched to {target_title or target_id[:8]}",
         )
         _bump_and_save(path, doc)
 
@@ -1176,6 +1195,7 @@ def cmd_report(path: Path, args):
         item = _find_by_id_or_prefix(doc['items'], args.id)
         now_iso = _now_iso()
         if next_status:
+            _check_reopen(doc, item, next_status)
             item['status'] = next_status
             item['done'] = next_status == 'done'
             item['completedAt'] = (item.get('completedAt') or now_iso) if item['done'] else None
@@ -1348,6 +1368,7 @@ def cmd_set_done(path: Path, args, done: bool):
         item = _find_by_id_or_prefix(doc['items'], args.id)
         now_iso = _now_iso()
         if item['done'] != done:
+            _check_reopen(doc, item, 'done' if done else 'todo')
             item['done'] = done
             item['status'] = 'done' if done else ('in_progress' if item.get('dispatchedAt') else 'todo')
             item['updatedAt'] = now_iso

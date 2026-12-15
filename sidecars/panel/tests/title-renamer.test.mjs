@@ -198,3 +198,19 @@ test('more than 4 legacy 新建中文对话 conversations outside top-6 all drai
     assert.notEqual(renamer.state.renamed[cid]?.title, '新建中文对话');
   }
 });
+
+test('background compaction leaves pre-install prompts alone even after recent activity', async t => {
+  for (const recentlyModified of [true, false]) {
+    const { renamer, calls } = await setup(t, { firstPrompt: RAW, summary: RAW });
+    const state = await renamer.loadState();
+    if (recentlyModified) {
+      const file = join(renamer.brainRoot, ID, '.system_generated', 'logs', 'transcript.jsonl');
+      await writeFile(file, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: RAW,
+        created_at: new Date(state.installedAtMs - 60000).toISOString() }));
+    } else {
+      state.installedAtMs = Date.now() + 1000;
+    }
+    await renamer.runSync(null, true);
+    assert.deepEqual(renames(calls), []);
+  }
+});

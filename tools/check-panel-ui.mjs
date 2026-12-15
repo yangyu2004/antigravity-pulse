@@ -44,8 +44,15 @@ const server=createServer(async(req,res)=>{
   res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','Content-Type');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
   if(req.method==='OPTIONS'){res.end();return;}
   res.setHeader('Content-Type','application/json');
-  if(path==='/api/metrics'){metricsCalls++;res.statusCode=failMetrics?503:200;res.end(JSON.stringify(failMetrics?{error:'Fixture unavailable'}:sample()));return;}
-  if(path==='/api/board'){res.end(JSON.stringify({todos:makeBoardTodos(),conversations:sampleConversations,conversationsAvailable:true,capabilities:{canList:true,canCreate:true,canDispatch:true},currentConversationId:id}));return;}
+  if(path==='/api/metrics'){
+   metricsCalls++;res.statusCode=failMetrics?503:200;
+   const data=sample();if(url.searchParams.get('omitTodos')==='1')delete data.todos;
+   res.end(JSON.stringify(failMetrics?{error:'Fixture unavailable'}:data));return;
+  }
+  if(path==='/api/board'){
+   const unchanged=url.searchParams.get('todosRevision')===String(boardRev)&&url.searchParams.get('todosToday')===fixtureToday;
+   res.end(JSON.stringify({...(unchanged?{todosUnchanged:true}:{todos:makeBoardTodos()}),conversations:sampleConversations,conversationsAvailable:true,capabilities:{canList:true,canCreate:true,canDispatch:true},currentConversationId:id}));return;
+  }
   let text='';for await(const chunk of req)text+=chunk;
   const body=text?JSON.parse(text):{};
   if(path==='/api/preferences'){if(req.method==='POST')prefs={...prefs,...body,revision:prefs.revision+1};res.end(JSON.stringify(prefs));return;}
@@ -138,11 +145,63 @@ try{
   await view.locator('#week-today-btn').click();
   await view.locator('#scope-day-btn').click();
 
+  if(mode==='deferred'){
+   const refresh=async()=>{
+    const response=page.waitForResponse(r=>r.url().includes('/api/board?')&&r.url().includes('force=1'),{timeout:6000});
+    await view.locator('#refresh-button').click();
+    const data=await (await response).json();
+    await view.locator('#refresh-button[aria-busy="false"]').waitFor();
+    return data;
+   };
+   for(const [kind,selector] of [['edit','#board-edit-title'],['report','#board-report-msg'],['dispatch','#board-dispatch-instruction']]){
+    await view.locator('[data-card-action="'+kind+'"]').click();
+    const input=view.locator(selector);
+    await input.fill('keep this draft');
+    await input.evaluate(el=>el.setSelectionRange(2,6));
+    const assignee=view.locator('[data-card-assignee]');
+    for(const target of [dailyCoordId,workerId]){
+     await assignee.selectOption(target);
+     await assignee.locator('option[value="'+target+'"][selected]').waitFor({state:'attached',timeout:3000});
+     assert.deepEqual(await input.evaluate(el=>[el.value,el.selectionStart,el.selectionEnd]),['keep this draft',2,6],kind+' draft after assignment');
+    }
+    if(kind==='dispatch'){
+     boardItems.find(it=>it.id.startsWith('t')).assigneeConversationId=dailyCoordId;
+     boardRev++;
+    }
+    const data=await refresh();
+    assert.deepEqual(await input.evaluate(el=>[el.value,el.selectionStart,el.selectionEnd]),['keep this draft',2,6]);
+    if(kind==='dispatch'){
+     assert.equal(await view.locator('[data-card-assignee]').inputValue(),workerId);
+     await view.locator('[data-card-action="confirm-dispatch"]').click();
+     await view.locator('#board-banner.error').filter({hasText:/changed/i}).waitFor({timeout:3000});
+     assert.equal(dispatchCalls.length,0,'a stale drawer must never dispatch to a different conversation');
+     assert.equal(await input.inputValue(),'keep this draft');
+    }else assert.equal(data.todosUnchanged,true);
+    await view.locator('[data-drawer] [data-card-action="cancel-drawer"]').first().click();
+   }
+   await view.locator('[data-card-assignee]').selectOption(workerId);
+   await view.locator('[data-card-assignee] option[value="'+workerId+'"][selected]').waitFor({state:'attached'});
+   let release;
+   const held=new Promise(resolve=>{release=resolve;});
+   await page.route('**/api/board?*',async route=>{await held;await route.continue();},{times:1});
+   rate=42.2;
+   const pending=refresh();
+   try{
+    await view.locator('#mini-tps').filter({hasText:'42.2'}).waitFor({timeout:3000});
+    await view.locator('#refresh-button[aria-busy="false"]').waitFor({timeout:1500});
+   }
+   finally{release();await pending;}
+   rate=38.7;await refresh();
+  }
+
   await view.locator('.board-card[data-todo-id^="t"] [data-card-action="dispatch"]').first().click();
   await view.locator('#board-dispatch-instruction').fill('Run dry-run twice');
   await view.locator('[data-card-action="confirm-dispatch"]').click();
   await view.locator('.board-card.status-in_progress').waitFor();
   assert.equal(dispatchCalls.length,1);
+  assert.equal(dispatchCalls[0].expectedAssignee,workerId);
+  assert.equal(dispatchCalls[0].expectedStatus,'todo');
+  assert.equal(dispatchCalls[0].expectedUpdatedAt,boardItems.find(it=>it.id.startsWith('t')).updatedAt);
   if(mode==='opaque-iframe'){
    await view.locator('.board-card.status-in_progress [data-card-action="jump"]').click();
    assert.deepEqual(await view.locator('html').evaluate(()=>window.__jumped),[workerId]);

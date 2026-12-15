@@ -161,3 +161,54 @@ test('ConversationBroker sanitizes errors and degrades cleanly when LS is unavai
   assert.match(digestZh, /⚠️ 已延期 1 项/);
   assert.ok(digestZh.indexOf('[⚠️延期1天 · 2026-12-02]') < digestZh.indexOf('[今天] [today001]'));
 });
+
+test('a stale dispatch cannot send after reassignment during conversation lookup', async t => {
+  const store = new TodoStore({ file: join(await makeTempDir(t), 'todos.json') });
+  const target = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const other = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const [item] = (await store.apply({ action: 'add', title: 'Dispatch', assigneeConversationId: target })).items;
+  let sent = 0;
+  const broker = new ConversationBroker({
+    rpc: async method => {
+      if (method === 'GetConversation') await store.apply({ action: 'assign', id: item.id, assigneeConversationId: other });
+      return {};
+    },
+    execAgentApi: async () => { sent++; },
+  });
+  const input = { todoId: item.id, targetConversationId: target, expectedAssignee: target, expectedUpdatedAt: item.updatedAt };
+  await assert.rejects(broker.dispatchTodo({ todoStore: store, input }), /Todo changed/);
+  await assert.rejects(broker.dispatchTodo({ todoStore: store, input: { ...input, targetConversationId: '', newTitle: 'New' } }), /Todo changed/);
+  assert.equal(sent, 0);
+});
+
+for (const spawn of [false, true]) test((spawn ? 'new' : 'existing') + ' conversation dispatch preserves same-ms completion and reassignment', async t => {
+  const now = Date.now();
+  const file = join(await makeTempDir(t), 'todos.json');
+  const store = new TodoStore({ file, now: () => now });
+  const other = new TodoStore({ file, now: () => now });
+  const target = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const replacement = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const [item] = (await store.apply({ action: 'add', title: 'Dispatch', assigneeConversationId: spawn ? null : target })).items;
+  const onDelivery = async () => {
+    await other.apply({ action: 'report', id: item.id, status: 'done', message: 'Completed' });
+    await other.apply({ action: 'assign', id: item.id, assigneeConversationId: replacement });
+  };
+  const broker = new ConversationBroker({
+    rpc: async (method, body) => {
+      if (method !== 'CreateConversation') return {};
+      assert.ok(body.prompt[0].text.includes(item.id));
+      await onDelivery();
+      return { conversation: { id: target, annotations: { title: body.title } } };
+    },
+    execAgentApi: spawn ? () => assert.fail('CreateConversation already sent the prompt') : onDelivery,
+  });
+  const destination = spawn ? { newTitle: 'New' } : { targetConversationId: target };
+  const result = await broker.dispatchTodo({ todoStore: store, input: { todoId: item.id, ...destination } });
+  const [live] = (await other.get()).items;
+  assert.equal(live.status, 'done');
+  assert.ok(live.done && live.completedAt);
+  assert.equal(live.assigneeConversationId, replacement);
+  assert.equal(result.todos.events[0].toConversationId, target);
+  assert.equal(result.todos.events[0].status, 'done');
+  assert.equal(live.dispatchCount, 1);
+});

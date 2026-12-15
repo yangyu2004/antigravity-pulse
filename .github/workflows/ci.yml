@@ -1,0 +1,42 @@
+name: Regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: npm test
+      - run: python3 -m unittest discover -s tests -v
+      - name: Prepare headless Chromium for browser tests
+        run: |
+          npm install --no-save --no-package-lock --no-audit --ignore-scripts playwright@1.62.1
+          ./node_modules/.bin/playwright install --with-deps chromium
+      - run: npm run test:panel-ui
+      - run: npm run test:ide
+      - run: npm run test:ui
+      - run: npm run test:usage-ui
+      - name: Build and check local packages
+        run: |
+          python3 manage.py package
+          python3 ide/package.py
+          cd dist
+          sha256sum -c *.sha256

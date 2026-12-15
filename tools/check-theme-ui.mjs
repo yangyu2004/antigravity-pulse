@@ -90,7 +90,7 @@ async function checkSurfaces(page,scope,inline){
       assert.equal(state.menu,state.card,'Quota menu must follow the card surface');
       assert.ok(state.ratios.every(item=>item.ratio>=4.5),JSON.stringify(state));
       assert.equal(await scope.locator('#context-summary').textContent(),before);
-      if(inline)await scope.locator('[data-card=context]').hover();
+      if(inline)assert.ok(await scope.locator('#context-card').isVisible());
       await scope.locator('#context-card').screenshot({path:join(output,`custom-${fixture[0]}-${inline?'inline':'panel'}.png`)});
     }
     // Config-only background is live, sanitized, and independently supported.
@@ -161,7 +161,7 @@ async function checkAccent(page,scope,inline){
   await set('light','210 100% 40%');await color('rgb(0, 102, 204)');
   previewHostTheme={};await set('dark',null);await color('rgb(133, 168, 255)','rgb(159, 173, 199)');
   if(inline){
-    await scope.locator('[data-card=context]').hover();await page.screenshot({path:join(output,'host-accent-inline.png')});
+    await page.screenshot({path:join(output,'host-accent-inline.png')});
   }else await page.screenshot({path:join(output,'host-accent-panel.png')});
 }
 async function checkRefresh(page,button){
@@ -193,7 +193,7 @@ async function checkRefresh(page,button){
     release();await button.page().waitForFunction(selector=>{
       const host=document.getElementById('ag-pulse-status-bar');
       return (host?.shadowRoot||document).querySelector(selector)?.getAttribute('aria-busy')==='false';
-    },await button.evaluate(e=>e.id?'#'+e.id:'.refresh'));
+    },await button.evaluate(e=>e.id?'#'+e.id:'#context-card .refresh'));
   }finally{clearTimeout(arrivalTimeout);release();await page.unrouteAll({behavior:'wait'});await page.emulateMedia({reducedMotion:'no-preference'});}
   // Failed refreshes must also settle the indicator and remain retryable.
   let abort;
@@ -205,7 +205,7 @@ async function checkRefresh(page,button){
     await page.waitForFunction(selector=>{
       const host=document.getElementById('ag-pulse-status-bar');
       return (host?.shadowRoot||document).querySelector(selector)?.getAttribute('aria-busy')==='false';
-    },await button.evaluate(e=>e.id?'#'+e.id:'.refresh'));
+    },await button.evaluate(e=>e.id?'#'+e.id:'#context-card .refresh'));
     assert.equal(await button.getAttribute('aria-disabled'),'false');
   }finally{abort();await page.unrouteAll({behavior:'wait'});}
   // Click while a real automatic poll is in flight: immediate feedback, then
@@ -227,7 +227,7 @@ async function checkRefresh(page,button){
     unblock();await page.waitForFunction(selector=>{
       const host=document.getElementById('ag-pulse-status-bar');
       return (host?.shadowRoot||document).querySelector(selector)?.getAttribute('aria-busy')==='false';
-    },await button.evaluate(e=>e.id?'#'+e.id:'.refresh'));
+    },await button.evaluate(e=>e.id?'#'+e.id:'#context-card .refresh'));
     assert.equal(queuedForced,1,'Manual refresh must run once after the ongoing poll: '+JSON.stringify({
       errors,health:await page.locator('#health-note').count()?await page.locator('#health-note').textContent():null,
       busy:await button.getAttribute('aria-busy')}));
@@ -266,7 +266,7 @@ try {
     await page.evaluate(mode=>document.body.dataset.theme=mode,mode);
     await page.waitForFunction(mode=>document.getElementById('ag-pulse-status-bar')?.dataset.pulseTheme===mode,mode);
     for(const card of ['speed','cache','context']) {
-      await host.locator(`[data-card=${card}]`).hover();
+      await host.locator(`[data-card=${card}]`).click();
       await host.locator(`#${card}-card`).waitFor({state:'visible'});
       const layering=await host.locator(`#${card}-card`).evaluate(element=>{
         const rect=element.getBoundingClientRect(),x=rect.x+rect.width/2,y=rect.y+40;
@@ -282,7 +282,7 @@ try {
       assert.equal(foreground,mode==='light'?'rgb(32, 38, 49)':'rgb(225, 227, 231)');
       await host.locator(`#${card}-card`).screenshot({path:join(output,`${mode}-${card}.png`)});
     }
-    await contextChip.hover();await host.locator('#card-language-zh').click();
+    await host.locator('#card-language-zh').click();
     assert.match(await host.locator('#context-summary').textContent(),/44%/);
     await page.screenshot({path:join(output,`${mode}-inline.png`)});
     await host.locator('.group-trigger').click();
@@ -308,7 +308,7 @@ try {
     assert.equal(await host.locator('.group-menu').isVisible(),false);
     assert.equal(await page.locator('[aria-label="Message input"]').evaluate(e=>document.activeElement===e),true);
     await page.evaluate(()=>window.testComposerClicks=0);
-    await contextChip.hover();await host.locator('.group-trigger').click();
+    await contextChip.click();await host.locator('.group-trigger').click();
     const value=await host.locator('#context-percent').textContent();
     await page.evaluate(mode=>document.body.dataset.theme=mode==='dark'?'light':'dark',mode);
     await page.waitForFunction(mode=>document.getElementById('ag-pulse-status-bar')?.dataset.pulseTheme!==mode,mode);
@@ -321,8 +321,8 @@ try {
   report.hostOverlayOcclusion=true;
   report.quotaMenuInteraction=true;
   report.inline=report.liveSwitch=report.hostOverridesOS=true;
-  await contextChip.hover();await checkRefresh(page,host.locator('.refresh'));
-  assert.equal(await host.locator('#context-card').isVisible(),true,'Refreshing must not close the hover card');
+  await contextChip.click();await checkRefresh(page,host.locator('#context-card .refresh'));
+  assert.equal(await host.locator('#context-card').isVisible(),true,'Refreshing must not close the pinned card');
   await checkAccent(page,host,true);
   await checkSurfaces(page,host,true);
   // No explicit theme: read an opaque modern CSS color from the composer.

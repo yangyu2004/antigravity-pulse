@@ -63,7 +63,7 @@ try{
       assert.equal(await strip.count(),1);
       const boundary=await strip.evaluate(e=>{const container=e.closest('[data-composer]'),editor=container.querySelector('.editor');return {sameContainer:container.contains(e)&&container.contains(editor),separateBranch:!e.parentElement.contains(editor)};});
       assert.deepEqual(boundary,{sameContainer:true,separateBranch:true});
-      await strip.locator('[data-card=context]').hover();
+      await strip.locator('[data-card=context]').click();
       await strip.locator('#context-summary').waitFor({state:'visible'});
       assert.match(await strip.locator('#context-summary').textContent(),/44%/);
       const expected=key.startsWith('legacy')?'Gemini':'Claude / GPT';

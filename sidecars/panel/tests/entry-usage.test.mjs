@@ -28,7 +28,7 @@ async function entryFixture(host,url,selection=false){
     'runtime-ui.mjs':{RuntimeUi:Ui,makeRendererSource:()=>''},
     'platform.mjs':{platformPaths:()=>({data:'fixture',settings:'settings.json'})},
     'preferences.mjs':{PreferencesStore:class{async snapshot(){return {};}}},
-    'todos.mjs':{TodoStore:class{async snapshot(){return {schema:1,revision:0,updatedAt:null,items:[],activeCount:0,doneCount:0,aiCount:0,groups:[]};} async apply(){return {schema:1,revision:1,updatedAt:null,items:[],activeCount:0,doneCount:0,aiCount:0,groups:[]};}},safeTodoErrorMessage:()=>'Todos could not be updated'},
+    'todos.mjs':{TodoStore:class{async snapshot(){return state.todos||{schema:1,revision:0,updatedAt:null,items:[],activeCount:0,doneCount:0,aiCount:0,groups:[]};} async apply(){return {schema:1,revision:1,updatedAt:null,items:[],activeCount:0,doneCount:0,aiCount:0,groups:[]};}},safeTodoErrorMessage:()=>'Todos could not be updated'},
     'sidecar-owner.mjs':{SidecarOwner:Owner},'host-theme.mjs':{readHostTheme:async()=>({})},
     'panel-source.mjs':{panelAppSource:()=>'',panelPageSource:()=>''},
     'updater.mjs':{AppUpdater:class{},releaseRuntimeDirectory(){}},
@@ -45,6 +45,23 @@ async function entryFixture(host,url,selection=false){
     return new SyntheticModule(Object.keys(values),function(){for(const [name,value]of Object.entries(values))this.setExport(name,value);},{context});
   });
   await entry.evaluate();
+  if(selection==='board'){
+    const read=async input=>{
+      if(host==='app')return apis.get('/api/board')(input);
+      let body;
+      await http({method:'GET',url:'/api/board?'+new URLSearchParams(input),headers:{host:'127.0.0.1:17891'}},
+        {setHeader(){},writeHead(){},end(value){body=value;}});
+      return JSON.parse(body);
+    };
+    state.todos={items:[],events:[{id:'event'}],revision:0,today:'2026-12-03'};
+    const input={todosRevision:'0',todosToday:state.todos.today};
+    const full=await read({}),same=await read(input),bad=await read({...input,todosRevision:''});
+    state.todos={...state.todos,today:'2026-12-04'};
+    const nextDay=await read(input);
+    state.todos={...state.todos,error:'Read failed'};
+    const failure=await read({...input,todosToday:state.todos.today});
+    return {full,same,bad,nextDay,failure};
+  }
   if(selection){
     const child='22222222-2222-2222-2222-222222222222';
     for(const input of [{},{conversationId:null},{conversationId:undefined},{conversationId:child,force:true,selectLatest:true}])await snapshot(input);
@@ -101,4 +118,19 @@ for(const host of ['app','preview'])test(`${host} real entrypoint keeps unknown 
   assert.equal(value.panelInputs.at(-1).conversationId,'22222222-2222-2222-2222-222222222222');
   assert.equal(value.panelInputs.at(-1).force,true);
   if(host==='preview')assert.deepEqual(value.statuses,[200,200,200]);
+});
+
+for(const host of ['app','preview'])test(host+' board skips unchanged todos only for valid matching revisions and dates',()=>{
+  const url=new URL('../main.mjs',import.meta.url).href;
+  const script='('+entryFixture.toString()+')('+JSON.stringify(host)+','+JSON.stringify(url)+',"board").then(value=>console.log(JSON.stringify(value)))';
+  const result=spawnSync(process.execPath,['--experimental-vm-modules','--input-type=module','-e',script],{encoding:'utf8',timeout:15000,windowsHide:true});
+  assert.equal(result.status,0,result.stderr);
+  const {full,same,bad,nextDay,failure}=JSON.parse(result.stdout.trim());
+  assert.equal(full.todos.events[0].id,'event');
+  assert.equal(same.todosUnchanged,true);
+  assert.equal(same.todos,undefined);
+  assert.deepEqual(same.conversations,[]);
+  assert.equal(bad.todos.revision,0);
+  assert.equal(nextDay.todos.today,'2026-12-04');
+  assert.equal(failure.todos.error,'Read failed');
 });

@@ -6,7 +6,7 @@ import { platformPaths } from './platform.mjs';
 
 const SCHEMA_VERSION = 1;
 const MAX_ITEMS = 300;
-const MAX_ACTIVE_ITEMS = 200;
+export const MAX_ACTIVE_ITEMS = 200;
 const MAX_TITLE_LEN = 140;
 const MAX_GROUP_LEN = 24;
 const MAX_NOTE_LEN = 240;
@@ -285,14 +285,12 @@ function pushEvent(doc, nowIso, event) {
   if (doc.events.length > MAX_EVENTS) doc.events.length = MAX_EVENTS;
 }
 
+function activeCount(doc) {
+  return doc.items.reduce((count, item) => count + Number(!item.done), 0);
+}
+
 function ensureCapacityForNewItem(doc, isNewActive = true) {
-  if (isNewActive) {
-    let activeCount = 0;
-    for (const entry of doc.items) {
-      if (!entry.done) activeCount++;
-    }
-    if (activeCount >= MAX_ACTIVE_ITEMS) throw new Error('Todo list is full');
-  }
+  if (isNewActive && activeCount(doc) >= MAX_ACTIVE_ITEMS) throw new Error('Todo list is full');
   while (doc.items.length >= MAX_ITEMS) {
     let oldestIdx = -1;
     let oldestTs = Infinity;
@@ -611,7 +609,12 @@ export class TodoStore {
       const doc = await this._readDiskFresh();
       const nowMs = this.now();
       const nowIso = new Date(nowMs).toISOString();
+      const previousActive = activeCount(doc);
       const changed = mutator(doc, nowIso, nowMs);
+      // Reopening an archive does not need a new slot. Never evict a sibling here.
+      if (changed && activeCount(doc) > Math.max(MAX_ACTIVE_ITEMS, previousActive)) {
+        throw new Error('Todo list is full');
+      }
       if (changed) {
         doc.revision = Math.max(nowMs, (doc.revision || 0) + 1);
         doc.updatedAt = nowIso;
@@ -831,12 +834,18 @@ export class TodoStore {
       return this._mutate((doc, nowIso) => {
         const item = doc.items.find(entry => entry.id === id);
         if (!item) throw new Error('Todo item not found');
-        const sameAssignee = item.assigneeConversationId === assigneeId;
-        item.assigneeConversationId = assigneeId;
-        if (assigneeTitle || !sameAssignee) item.assigneeTitle = assigneeTitle;
-        item.status = 'in_progress';
-        item.done = false;
-        item.completedAt = null;
+        // A worker can report or be reassigned while the message is in flight.
+        const before = input.beforeDispatch;
+        const unchanged = !before || (item.updatedAt === before.updatedAt && item.status === before.status &&
+          item.assigneeConversationId === before.assigneeConversationId && item.dispatchCount === before.dispatchCount &&
+          item.reports[0]?.id === before.reports?.[0]?.id);
+        if (unchanged && (!item.done || activeCount(doc) < MAX_ACTIVE_ITEMS)) {
+          if (assigneeTitle || item.assigneeConversationId !== assigneeId) item.assigneeTitle = assigneeTitle;
+          item.assigneeConversationId = assigneeId;
+          item.status = 'in_progress';
+          item.done = false;
+          item.completedAt = null;
+        }
         item.dispatchedAt = nowIso;
         item.dispatchCount = (Number.isSafeInteger(item.dispatchCount) ? item.dispatchCount : 0) + 1;
         item.updatedAt = nowIso;
@@ -846,9 +855,9 @@ export class TodoStore {
           todoTitle: item.title,
           fromConversationId: fromConv || doc.coordinator?.conversationId || null,
           toConversationId: assigneeId,
-          toTitle: item.assigneeTitle || assigneeTitle,
-          status: 'in_progress',
-          message: message || `Dispatched to ${item.assigneeTitle || assigneeId.slice(0, 8)}`,
+          toTitle: assigneeTitle,
+          status: item.status,
+          message: message || `Dispatched to ${assigneeTitle || assigneeId.slice(0, 8)}`,
         });
         return true;
       });

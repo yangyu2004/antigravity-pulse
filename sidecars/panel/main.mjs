@@ -49,13 +49,15 @@ const compactTodosForMetrics=snap=>{
     })),
   };
 };
+const todosMatch=(todos,input)=>Boolean(todos?.today)&&!todos.error&&todos.today===input?.todosToday&&
+  Number.isSafeInteger(todos.revision)&&(input.todosRevision===todos.revision||input.todosRevision===String(todos.revision));
 const boardSnapshot=async(input={})=>{
   const [todos,convRes]=await Promise.all([
     todoStore.snapshot(),
     broker.listConversations({force:input?.force===true||input?.force==='1'}),
   ]);
   return {
-    todos,
+    ...(todosMatch(todos,input)?{todosUnchanged:true}:{todos}),
     conversations:convRes.conversations,
     conversationsAvailable:convRes.available,
     capabilities:broker.capabilities(),
@@ -71,8 +73,7 @@ const metrics = async input => {
   let todosExtra={};
   if(input?.omitTodos!==true){
     const rawTodos=await todoStore.snapshot();
-    const revMatch=!rawTodos?.error&&Number.isSafeInteger(input?.todosRevision)&&rawTodos?.revision===input.todosRevision&&(!rawTodos?.today||rawTodos.today===input?.todosToday);
-    todosExtra=revMatch?{todosUnchanged:true}:{todos:compactTodosForMetrics(rawTodos)};
+    todosExtra=todosMatch(rawTodos,input)?{todosUnchanged:true}:{todos:compactTodosForMetrics(rawTodos)};
   }
   return {...base,...todosExtra,hostLocalization:s.hostLocalization!==false,usage:await usage.snapshot({sync:input?.usageSync===true}),preferences:await preferences.snapshot(),theme:await readHostTheme(),integration:integration.health};
 };
@@ -129,7 +130,7 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     if(ownership&&!await ownership.isOwner())return new Response(JSON.stringify({error:'Sidecar ownership changed'}),{status:409,contentType:'application/json'});
     return fn();
   };
-  app.api('/api/board',data=>guardBoardGet(()=>boardSnapshot({conversationId:data?.conversationId||null,force:data?.force===true||data?.force==='1'})),'GET');
+  app.api('/api/board',data=>guardBoardGet(()=>boardSnapshot(data)),'GET');
   app.api('/api/conversations',data=>guardBoardGet(()=>broker.listConversations({force:data?.force===true||data?.force==='1'})),'GET');
   const guardBoardPost=async(data,fn)=>{
     try{
@@ -225,7 +226,11 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (url.pathname === '/api/board') {
       if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
-      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(await boardSnapshot({ conversationId: url.searchParams.get('conversationId'), force: url.searchParams.get('force') === '1' }))); }
+      try {
+        const data=await boardSnapshot(Object.fromEntries(url.searchParams));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(data));
+      }
       catch { res.writeHead(500); res.end('{"error":"Blackboard unavailable"}'); }
       return;
     }

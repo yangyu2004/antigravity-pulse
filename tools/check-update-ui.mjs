@@ -45,7 +45,7 @@ try{
  await page.locator('#update-status').filter({hasText:'up to date'}).waitFor();
  assert.equal(await page.locator('#update-action').isVisible(),false);
  await page.locator('#update-close').click();await page.locator('[data-card=context]').click();
- await page.locator('#card-language-zh-tw').click();await page.locator('[data-card=context]').click();
+ await page.locator('#card-language-zh-tw').click();
  const footer=await page.locator('.card-language').evaluate(row=>{const r=row.getBoundingClientRect();return {overflow:row.scrollWidth>row.clientWidth,inside:[...row.querySelectorAll('button')].filter(b=>b.getClientRects().length).every(b=>{const x=b.getBoundingClientRect();return x.left>=r.left&&x.right<=r.right+.5;})};});
  assert.equal(footer.overflow,false);assert.equal(footer.inside,true,'Three languages and update menu fit the context footer');
  await page.locator('#plugin-menu-button').click();assert.equal(await page.locator('#check-update').textContent(),'檢查更新');
@@ -66,7 +66,7 @@ try{
   ['zh-TW','verification','plan-expired','更新資訊已變更或過期，請重新檢查更新'],
  ]){
   await page.locator('#update-close').click();await page.locator('[data-card=context]').click();
-  await page.locator(`[data-language-choice="${language}"]`).click();await page.locator('[data-card=context]').click();
+  await page.locator(`[data-language-choice="${language}"]`).click();
   await page.evaluate(({code,detail})=>{agPulseHost.updatePlugin=async()=>({state:'error',host:'app',currentVersion:'0.8.8',latestVersion:'0.8.9',error:code,errorDetail:detail,privatePath:'C:\\private-user\\.gemini',traceback:'secret traceback'});},{code,detail});
   await page.locator('#plugin-menu-button').click();await page.locator('#check-update').click();
   await page.locator('#update-feedback').filter({hasText:message}).waitFor();

@@ -20,10 +20,8 @@ module.exports = function installAgPulseInlineWidget() {
   // /c/<id> URL, and must never inherit the desktop's conversation fallback.
   const surface=window.__agPulseSurface;
   const setMarkup=(element,markup)=>{if(surface?.setMarkup)surface.setMarkup(element,markup);else element.innerHTML=markup;};
-  let node=null,root=null,data=null,pending=false,cardName=null,hoverTimer=null,openTimer=null,warmUntil=0,lastConversation=null,lastFetch=0,lastExpiredRefresh=0,resizeObserver=null,groupMenu=null,themeController=null,changingCards=false;
+  let node=null,root=null,data=null,pending=false,cardName=null,lastConversation=null,lastFetch=0,lastExpiredRefresh=0,resizeObserver=null,groupMenu=null,themeController=null,changingCards=false;
   let todoFilter='active',todoGroupFilter='all',todoDraftPriority='normal',todoEditingId=null,todoBusy=false,todoError='',todoLastSig='',todoExtractTimer=null,todoHideTimer=null;
-  const HOVER_DELAY=250,WARM_WINDOW=350,LEAVE_DELAY=120;
-  const isWarm=()=>Boolean(cardName||Date.now()<warmUntil);
   let chosen=localGet('ag-pulse-group'),group=null;
   let refreshRequest=null,manualRequest=null,requestEpoch=0,disposed=false;
   let composer=null,layoutFrame=null;
@@ -505,21 +503,13 @@ module.exports = function installAgPulseInlineWidget() {
     return r.width>0&&r.height>0&&e.width>0&&e.height>0&&gap<=48&&overlap<=2&&Math.min(r.right,e.right)>Math.max(r.left,e.left)&&p.height<=e.height+r.height+96;
   }
   function closeGroup(){groupMenuMotion?.cancel();groupMenuMotion=null;for(const e of root?.querySelectorAll('.group-menu')||[])e.hidden=true;for(const e of root?.querySelectorAll('.group-trigger')||[])e.setAttribute('aria-expanded','false');groupMenu=null;}
-  // Pointer clicks and dialog focus restoration leave buttons focused after
-  // the pointer departs. Only keyboard-visible focus keeps a card engaged.
-  // The explicit first-use action moves focus into language choices. Keep
-  // that guided destination available until the user chooses or leaves it.
-  const cardEngaged=()=>Boolean(root?.activeElement?.matches(':focus-visible')||(guideOpened&&!guideDismissed&&cardName==='context'&&root?.activeElement?.matches('[data-language-choice]'))||groupMenu||node?.matches(':hover')||root?.querySelector('.card:not([hidden]):hover'));
   function cardVisibility(element,visible){
     if(visible){hidden(element,false);if(element.hasAttribute('popover')&&!element.matches(':popover-open'))element.showPopover();}
     else {if(element.hasAttribute('popover')&&element.matches(':popover-open'))element.hidePopover();hidden(element,true);}
   }
-  function hide({keepWarm=false}={}){
-    clearTimeout(openTimer);openTimer=null;
-    clearTimeout(hoverTimer);hoverTimer=null;
+  function hide(){
     clearTimeout(todoHideTimer);todoHideTimer=null;
     cardMotion?.cancel();cardMotion=null;
-    if(!keepWarm)warmUntil=0;
     changingCards=true;
     try{closeGroup();cardName=null;for(const e of root?.querySelectorAll('[data-card]')||[])e.setAttribute('aria-expanded','false');for(const e of root?.querySelectorAll('.card')||[])cardVisibility(e,false);}
     finally{changingCards=false;}
@@ -529,11 +519,9 @@ module.exports = function installAgPulseInlineWidget() {
     if(disposed||!node?.isConnected||changingCards||usageDashboard?.isOpen||node.dataset.layout==='blocked')return;
     const prevCard=cardName;
     if(cardName!==name)closeGroup();
-    clearTimeout(hoverTimer);hoverTimer=null;
-    clearTimeout(openTimer);openTimer=null;
     clearTimeout(todoHideTimer);todoHideTimer=null;
     if(name==='todos'&&Date.now()-lastFetch>250)void refresh(true);
-    cardName=name;warmUntil=0;
+    cardName=name;
     if(prevCard!==name){
       if(name==='todos'){resetInlinePill(root.querySelector('.todo-tabs'));resetInlinePill($('todo-group-bar'));}
       if(name==='context')resetInlinePill(root.querySelector('.language-options'));
@@ -559,33 +547,6 @@ module.exports = function installAgPulseInlineWidget() {
       }
     }
     requestAnimationFrame(()=>{position();syncVisibleCardPills(true);});
-  }
-  function hoverChip(name){
-    clearTimeout(hoverTimer);
-    if(isWarm()){
-      clearTimeout(openTimer);openTimer=null;
-      show(name);
-    }else{
-      clearTimeout(openTimer);
-      const anchor=node,chip=root?.querySelector(`[data-card="${name}"]`),editor=composer?.editor,conversation=conversationId();
-      openTimer=setTimeout(()=>{
-        openTimer=null;
-        // A host route/composer replacement can detach the chip without a
-        // pointerleave. Never show a stale or disconnected top-layer popover.
-        if(disposed||node!==anchor||!anchor?.isConnected||!chip?.isConnected||!chip.matches(':hover')||composer?.editor!==editor||conversationId()!==conversation)return;
-        show(name);
-      },HOVER_DELAY);
-    }
-  }
-  function leaveChip(){
-    clearTimeout(openTimer);openTimer=null;
-  }
-  function scheduleHide(){
-    clearTimeout(openTimer);openTimer=null;
-    clearTimeout(hoverTimer);
-    // Measure the warm window from pointer departure, not the later hide.
-    if(cardName)warmUntil=Date.now()+WARM_WINDOW;
-    hoverTimer=setTimeout(()=>{hoverTimer=null;if(!cardEngaged())hide({keepWarm:true});},LEAVE_DELAY);
   }
   function position(){
     positionGuide();
@@ -732,6 +693,7 @@ module.exports = function installAgPulseInlineWidget() {
       }
       return;
     }
+    if(composer&&composer.editor!==found.editor&&cardName)hide();
     const prevBranch=composer?.branch;
     found.native=composer?.branch===found.branch&&composer?.anchor===found.anchor?composer.native:captureNative(found);
     if(found.kind==='ide')found.native.reserve=surface.nativeReserve(found);
@@ -1000,7 +962,7 @@ module.exports = function installAgPulseInlineWidget() {
       });
       $('open-usage')?.addEventListener('click',(e)=>{
         e.stopPropagation();
-        const btn=e.currentTarget;
+        const btn=root.querySelector('[data-card=cache]');
         hide();
         if(data?.usage)usageDashboard.open(data.usage,btn);
         void refresh(true,true).then(()=>{if(data?.usage&&!usageDashboard.isOpen)usageDashboard.open(data.usage,btn);});
@@ -1532,8 +1494,14 @@ module.exports = function installAgPulseInlineWidget() {
   }
   function chooseGroup(groups,speed){
     if(chosen&&groups.some(g=>g.id===chosen))return groups.find(g=>g.id===chosen);
-    const modelText=((composer?.model?.getAttribute('aria-label')||'')+' '+(composer?.model?.textContent||'')+' '+(speed?.model||'')).toLowerCase();
-    return groups.find(g=>/gemini/.test(modelText)?/gemini/i.test(g.id+' '+g.name):/claude|gpt|sonnet|opus|o1|o3/.test(modelText)?/3p|claude|gpt/i.test(g.id+' '+g.name):false)||groups[0]||null;
+    // The composer can switch models before the next sample arrives.
+    const selected=(composer?.model?.getAttribute('aria-label')||'')+' '+(composer?.model?.textContent||'');
+    for(const model of [selected,speed?.model]){
+      const pattern=/gemini/i.test(model)?/gemini/i:/claude|gpt|sonnet|opus|o1|o3/i.test(model)?/3p|claude|gpt/i:null;
+      const match=pattern&&groups.find(g=>pattern.test(g.id+' '+g.name));
+      if(match)return match;
+    }
+    return groups[0]||null;
   }
   function renderQuotaWindow(winKey,prefix){
     const bucket=group?.windows?.[winKey];
@@ -1550,7 +1518,7 @@ module.exports = function installAgPulseInlineWidget() {
     }
     text(`${prefix}-reset`,date(bucket?.resetAt));
     text(`${prefix}-countdown`,timer(bucket?.resetAt));
-    text(`${prefix}-note`,!bucket?.available?t('noQuota'):bucket.disabled?t('disabledQuota'):remaining===null?t('noFraction'):`${t('sharedQuota')} ${t('quotaSource')}`);
+    text(`${prefix}-note`,!bucket?.available?t('noQuota'):bucket.disabled?t('disabledQuota'):remaining===null?t('noFraction'):`${t(composer?.kind==='subagent'?'accountQuota':'sharedQuota')} ${t('quotaSource')}`);
   }
   function renderMetrics(){
     const groups=data?.groups||[],speed=data?.speed||null;
@@ -1566,10 +1534,12 @@ module.exports = function installAgPulseInlineWidget() {
           e.stopPropagation();
           chosen=btn.dataset.groupId;localSet('ag-pulse-group',chosen);
           closeGroup();render();
+          $('group-trigger')?.focus({preventScroll:true});
         });
       }
     }
-    for(const el of root.querySelectorAll('.group-name'))el.textContent=group?label(group):'—';
+    const groupName=group?label(group):'—';
+    for(const el of root.querySelectorAll('.group-name'))if(el.textContent!==groupName)el.textContent=groupName;
     renderQuotaWindow('5h','five');
     renderQuotaWindow('weekly','week');
 
@@ -1627,7 +1597,8 @@ module.exports = function installAgPulseInlineWidget() {
     const pctVal=hasCap?Math.round(ctx.usedFraction*100):null;
     metricText('context-percent',pctVal!==null?`${pctVal}%`:'—');
     style($('context-ring'),'--used-angle',hasCap?`${Math.min(1,Math.max(0,ctx.usedFraction))*360}deg`:'0deg');
-    text('context-summary',hasCap?t('contextUsed',{used:pctVal,remaining:Math.max(0,Math.round((ctx.remainingFraction??1-ctx.usedFraction)*100))}):t('contextUnknown'));
+    const isNew=!speed&&surface?.conversationState?.(composer)?.status==='new';
+    text('context-summary',isNew?t('waitingRequest'):hasCap?t('contextUsed',{used:pctVal,remaining:Math.max(0,Math.round((ctx.remainingFraction??1-ctx.usedFraction)*100))}):t('contextUnknown'));
     text('context-tokens',ctx?t('contextTokens',{used:compact(ctx.usedTokens),max:ctx.maxTokens===null?'—':compact(ctx.maxTokens)}):'—');
     text('context-model',ctx?.model||speed?.model||'—');
     style($('context-fill'),'width',hasCap?`${Math.min(1,Math.max(0,ctx.usedFraction))*100}%`:'0%');
@@ -1709,9 +1680,11 @@ module.exports = function installAgPulseInlineWidget() {
     });
     if(relevant)scheduleLayout();
   });observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class','hidden','inert','data-cascade-id','data-testid','data-tooltip-id','aria-label','role','contenteditable']});
-  const onKey=e=>{if(e.key==='Escape'&&!e.isComposing&&cardName){e.preventDefault();e.stopPropagation();if(todoEditingId){todoEditingId=null;renderTodos(data?.todos,true);return;}hide();}}, onPointer=e=>{if(node&&!e.composedPath().includes(node))hide();};
+  const onKey=e=>{if(e.key==='Escape'&&!e.isComposing&&cardName){e.preventDefault();e.stopPropagation();if(todoEditingId){todoEditingId=null;renderTodos(data?.todos,true);return;}hide();}};
+  // Host editors may stop propagation. Observe outside presses before they reach the editor.
+  const onPointer=e=>{if(cardName&&node&&!e.composedPath().includes(node))hide();};
   const onFocus=e=>{if(!node||!e.composedPath().includes(node))scheduleLayout();};
-  document.addEventListener('keydown',onKey);document.addEventListener('pointerdown',onPointer);document.addEventListener('focusin',onFocus);
+  document.addEventListener('keydown',onKey);document.addEventListener('pointerdown',onPointer,true);document.addEventListener('focusin',onFocus);
   window.addEventListener('resize',scheduleLayout);document.addEventListener('scroll',scheduleLayout,true);
   densityMedia.addEventListener('change',stopDensityMotion);
   const onVisibility=()=>{if(!document.hidden&&!disposed){mount();fit();tick();position();refresh();}};
@@ -1727,8 +1700,8 @@ module.exports = function installAgPulseInlineWidget() {
   },1000);
   window.__agPulseDispose=()=>{
     disposed=true;requestEpoch++;pending=false;refreshRequest=null;stopDensityMotion();densityFrame=null;densityProbe=null;compactProbe=null;
-    clearInterval(timerId);clearTimeout(hoverTimer);clearTimeout(openTimer);clearTimeout(todoExtractTimer);clearTimeout(todoHideTimer);todoExtractTimer=null;todoHideTimer=null;for(const tid of inlineCopiedTimers.values())clearTimeout(tid);inlineCopiedTimers.clear();inlinePillObserver?.disconnect();inlinePillObserver=null;inlinePills.clear();cardMotion?.cancel();groupMenuMotion?.cancel();if(layoutFrame!==null)cancelAnimationFrame(layoutFrame);observer.disconnect();resizeObserver?.disconnect();themeController?.dispose();preferences.dispose();hostTranslator?.dispose();hide();usageDashboard?.dispose();updateMenu?.dispose();clearInlineChatCards();node?.remove();
-    document.removeEventListener('keydown',onKey);document.removeEventListener('pointerdown',onPointer);document.removeEventListener('focusin',onFocus);document.removeEventListener('visibilitychange',onVisibility);
+    clearInterval(timerId);clearTimeout(todoExtractTimer);clearTimeout(todoHideTimer);todoExtractTimer=null;todoHideTimer=null;for(const tid of inlineCopiedTimers.values())clearTimeout(tid);inlineCopiedTimers.clear();inlinePillObserver?.disconnect();inlinePillObserver=null;inlinePills.clear();cardMotion?.cancel();groupMenuMotion?.cancel();if(layoutFrame!==null)cancelAnimationFrame(layoutFrame);observer.disconnect();resizeObserver?.disconnect();themeController?.dispose();preferences.dispose();hostTranslator?.dispose();hide();usageDashboard?.dispose();updateMenu?.dispose();clearInlineChatCards();node?.remove();
+    document.removeEventListener('keydown',onKey);document.removeEventListener('pointerdown',onPointer,true);document.removeEventListener('focusin',onFocus);document.removeEventListener('visibilitychange',onVisibility);
     document.removeEventListener('scroll',scheduleLayout,true);window.removeEventListener('resize',scheduleLayout);
     densityMedia.removeEventListener('change',stopDensityMotion);
     document.removeEventListener('DOMContentLoaded',mount);node=null;root=null;composer=null;

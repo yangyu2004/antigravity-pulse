@@ -139,7 +139,7 @@ let snapshot = null, selectedGroup = localGet('ag-pulse-group'), group = null;
 let pending = false, timer = null, serverOffset = 0, lastExpiredRefresh = 0;
 let selectedCard = 'speed', cardMotion = null;
 let activeView = new URLSearchParams(location.search).get('view') === 'metrics' ? 'metrics' : 'board';
-let refreshRequest = null, manualRequest = null;
+let refreshRequest = null, manualRequest = null, boardPending = false, boardForceQueued = false;
 
 // Local calendar date helpers (strictly local TZ, never UTC date slicing)
 function localTodayStr(){
@@ -219,7 +219,10 @@ let draftPriority = 'normal';
 let editingId = null;
 let dispatchingId = null;
 let dispatchSpawnMode = false;
+let dispatchSnapshot = null;
+const pendingDispatches = new Set();
 let reportingId = null;
+let drawerDraft = null;
 let expandedReports = new Set();
 let boardBusy = false;
 let boardBannerTimer = null;
@@ -523,6 +526,8 @@ async function postJson(path, payload){
   });
   let data=null;
   try{data=await res.json();}catch{}
+  if(data?.error==='Todo changed')throw new Error(t('boardTodoChanged'));
+  if(data?.error==='Todo list is full')throw new Error(t('boardTodoFull'));
   if(!res.ok||data?.error)throw new Error(data?.error||t('boardActionFailed'));
   return data;
 }
@@ -906,6 +911,33 @@ function renderOverdueSectionHtml(overdueItems,ctx){
   </section>`;
 }
 
+// A mutation may rebuild or temporarily filter out the card being edited.
+// Only carry a draft across renders of that same task and drawer.
+function replaceTaskList(list,html){
+  const id=editingId||dispatchingId||reportingId;
+  const kind=editingId?'edit':dispatchingId?'dispatch':'report';
+  if(!id||drawerDraft?.id!==id||drawerDraft.kind!==kind)drawerDraft=null;
+  const drawer=id&&findCardEl(id)?.querySelector('.board-drawer-shell:not([inert]) [data-drawer]');
+  const focused=document.activeElement;
+  if(drawer?.dataset.drawer===kind){
+    const fields=new Map();
+    for(const el of drawer.querySelectorAll('input,select')){
+      fields.set(el.id,{value:el.value,checked:el.checked,start:el.selectionStart,end:el.selectionEnd,direction:el.selectionDirection});
+    }
+    drawerDraft={id,kind,fields};
+  }
+  list.innerHTML=html;
+  if(!drawerDraft)return;
+  for(const [key,field] of drawerDraft.fields){
+    const el=$(key);
+    if(!el)continue;
+    if(el.type==='checkbox')el.checked=field.checked;
+    else el.value=field.value;
+    if(focused?.id===key)el.focus({preventScroll:true});
+    if(field.start!=null)el.setSelectionRange(field.start,field.end,field.direction);
+  }
+}
+
 function renderBoard(force=false){
   const todos=boardTodos||{items:[],events:[],activeCount:0,doneCount:0,groups:[],statusCounts:{todo:0,in_progress:0,review:0,blocked:0,done:0},coordinator:{conversationId:null,title:''}};
   const today=effectiveToday();
@@ -1007,7 +1039,8 @@ function renderBoard(force=false){
   const listEl=$('board-task-list');
   const activeEl=document.activeElement;
   const interactingInList=Boolean(listEl&&activeEl&&listEl.contains(activeEl)&&activeEl.matches('input,textarea,select'));
-  if(!force&&(editingId||dispatchingId||reportingId||interactingInList))return;
+  const hasDrawer=(editingId||dispatchingId||reportingId)&&listEl?.querySelector('.board-drawer-shell:not([inert])');
+  if(!force&&(hasDrawer||interactingInList))return;
 
   const convMap=new Map(conversations.map(c=>[c.id,c]));
   const needle=searchQuery.trim().toLowerCase();
@@ -1135,7 +1168,7 @@ function renderBoard(force=false){
     }
   }
 
-  listEl.innerHTML=parts.join('');
+  replaceTaskList(listEl,parts.join(''));
 }
 
 function renderFeed(events,force=false){
@@ -1416,20 +1449,25 @@ $('board-task-list')?.addEventListener('change',async(e)=>{
     if(val==='__new__'){
       animateCardRegion(id,'.board-drawer-shell',()=>{
         editingId=null;reportingId=null;dispatchingId=id;dispatchSpawnMode=true;
+        dispatchSnapshot=boardTodos?.items.find(item=>item.id===id);
         renderBoard(true);
       });
       $('board-dispatch-new-title')?.focus();
       return;
     }
-    if(dispatchingId===id)dispatchSpawnMode=!val;
     const conv=conversations.find(c=>c.id===val);
-    await runTodoMutation({
+    const next=await runTodoMutation({
       action:'assign',
       id,
       assigneeConversationId:val||null,
       assigneeTitle:conv?.title||'',
       fromConversationId:currentConvId(),
     });
+    if(next&&dispatchingId===id){
+      dispatchSnapshot=next.items.find(item=>item.id===id);
+      dispatchSpawnMode=!val;
+      renderBoard(true);
+    }
   }
 });
 
@@ -1578,18 +1616,28 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
     animateCardRegion(id,'.board-drawer-shell',()=>{
       editingId=null;reportingId=null;
       dispatchingId=id;dispatchSpawnMode=!item?.assigneeConversationId;
+      dispatchSnapshot=item;
       renderBoard(true);
     });
     ($('board-dispatch-instruction')||$('board-dispatch-new-title'))?.focus();
     return;
   }
   if(action==='confirm-dispatch'){
-    if(actionBtn.disabled)return;
-    const spawnMode=dispatchSpawnMode||!item?.assigneeConversationId;
+    if(actionBtn.disabled||boardBusy||pendingDispatches.has(id))return;
+    const before=dispatchSnapshot;
+    if(!item||before?.id!==id||item.assigneeConversationId!==before.assigneeConversationId||
+       item.updatedAt!==before.updatedAt||item.status!==before.status){
+      showBanner(t('boardTodoChanged'),true,4500);
+      return;
+    }
+    const spawnMode=dispatchSpawnMode||!before.assigneeConversationId;
     const instruction=($('board-dispatch-instruction')?.value||'').trim();
     const payload={
       todoId:id,
       instruction,
+      expectedAssignee:before.assigneeConversationId,
+      expectedUpdatedAt:before.updatedAt,
+      expectedStatus:before.status,
       fromConversationId:currentConvId(),
       language:language.language,
     };
@@ -1599,22 +1647,26 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
       payload.newTitle=newTitle;
       payload.model=$('board-dispatch-model')?.value||'flash';
     }else{
-      payload.targetConversationId=item.assigneeConversationId;
-      payload.targetTitle=item.assigneeTitle||'';
+      payload.targetConversationId=before.assigneeConversationId;
+      payload.targetTitle=before.assigneeTitle||'';
     }
+    pendingDispatches.add(id);
     actionBtn.disabled=true;
     morphButtonText(actionBtn,t('boardDispatching'),{lockWidth:true});
     try{
       const out=await postJson('/api/board/dispatch',payload);
       if(out.todos)applyTodosSnapshot(out.todos);
       if(Array.isArray(out.conversations))conversations=out.conversations;
-      dispatchingId=null;dispatchSpawnMode=false;
-      renderBoard(true);
+      const finished=dispatchingId===id&&dispatchSnapshot===before;
+      if(finished){dispatchingId=null;dispatchSpawnMode=false;}
+      renderBoard(finished);
       showBanner(`${t('boardDispatched')} → ${out.conversationTitle||out.conversationId?.slice(0,8)||''}`,false,3000);
     }catch(err){
       showBanner(err?.message||t('boardActionFailed'),true,4500);
       actionBtn.disabled=false;
       morphButtonText(actionBtn,t('boardDispatchSend'),{lockWidth:true});
+    }finally{
+      pendingDispatches.delete(id);
     }
     return;
   }
@@ -1701,41 +1753,49 @@ function refreshManually(){
     }
   })();
 }
-async function refreshBoard(force = false){
+async function refreshBoard(force){
+  // Coalesce repeated manual refreshes while a conversation lookup is still running.
+  if(boardPending){if(force)boardForceQueued=true;return;}
+  boardPending=true;
   try{
     const params=new URLSearchParams();
     const cid=currentConvId();
     if(cid)params.set('conversationId',cid);
+    if(boardTodos?.today&&!boardTodos.error&&Number.isSafeInteger(boardTodos.revision)){
+      params.set('todosRevision',String(boardTodos.revision));
+      params.set('todosToday',boardTodos.today);
+    }
     if(force)params.set('force','1');
     const res=await transport()(`/api/board?${params}`,{cache:'no-store'});
     if(!res.ok)return;
     const data=await res.json();
-    if(data?.todos)applyTodosSnapshot(data.todos);
+    if(data?.todos&&!data.todos.error)applyTodosSnapshot(data.todos);
     if(Array.isArray(data?.conversations))conversations=data.conversations;
     conversationsAvailable=Boolean(data?.conversationsAvailable);
-    renderBoard(force);
+    // A forced network refresh must still respect an open drawer and its selection.
+    renderBoard();
   }catch{
     // Board fetch is best-effort alongside metrics poll (e.g. fixture tests mocking only /api/metrics).
+  }finally{
+    boardPending=false;
+    if(boardForceQueued){boardForceQueued=false;void refreshBoard(true);}
   }
 }
 function refresh(force = false) {
   if (pending) return refreshRequest;
   pending = true;
+  void refreshBoard(force);
   refreshRequest=(async()=>{
   try {
     const params = new URLSearchParams();
     if (host?.conversationId) params.set('conversationId',host.conversationId);
     params.set('omitTodos','1');
     if (force) params.set('force','1');
-    const [metricsResp] = await Promise.all([
-      transport()(`/api/metrics?${params}`,{cache:'no-store'}),
-      refreshBoard(force),
-    ]);
+    const metricsResp = await transport()('/api/metrics?'+params,{cache:'no-store'});
     if (!metricsResp.ok) throw new Error(t('panelUnavailable'));
     const value = await metricsResp.json();
     if (!['live','stale','offline'].includes(value.connection)) throw new Error(t('invalidData'));
     snapshot = value;
-    if(value.todos){applyTodosSnapshot(value.todos);renderBoard(false);}
     if(Object.hasOwn(value,'theme'))themeController.setHostTheme(value.theme);
     if(value.preferences)preferences.sync(value.preferences);
     serverOffset = Date.parse(value.serverTime) - Date.now();

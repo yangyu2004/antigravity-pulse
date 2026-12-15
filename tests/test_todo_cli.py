@@ -1,4 +1,6 @@
+import importlib.util
 import json
+from unittest.mock import patch
 import os
 from pathlib import Path
 import stat
@@ -18,6 +20,65 @@ class TodoCliTests(unittest.TestCase):
             sys.executable, str(CLI), '--file', str(todos_file), *args
         ]
         return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    def test_dispatch_preserves_concurrent_report_and_new_assignee(self):
+        self._concurrent_dispatch(spawn=False)
+
+    def test_new_conversation_preserves_concurrent_report_and_new_assignee(self):
+        self._concurrent_dispatch(spawn=True)
+
+    def _concurrent_dispatch(self, spawn):
+        spec = importlib.util.spec_from_file_location('pulse_todo', CLI)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'todos.json'
+            target = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+            other = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+            item = json.loads(self._run_cli('add', 'Job', '--json', todos_file=path).stdout)['item']
+
+            def send(*args, **kwargs):
+                # The panel writes to the same file while the CLI awaits delivery.
+                script = (
+                    "import { TodoStore } from './compat/todos.mjs';"
+                    "const store = new TodoStore({ file: process.argv[1] });"
+                    "await store.apply({ action:'report', id:process.argv[2], status:'done', message:'Completed' });"
+                    "await store.apply({ action:'assign', id:process.argv[2], assigneeConversationId:process.argv[3] });"
+                )
+                subprocess.run(['node', '--input-type=module', '-e', script, str(path), item['id'], other],
+                               cwd=ROOT, check=True, timeout=15)
+
+            def create(method, body):
+                self.assertEqual(method, 'CreateConversation')
+                self.assertIn(item['id'], body['prompt'][0]['text'])
+                send()
+                return {'conversation': {'id': target}}
+
+            destination = ['--new-title', 'New'] if spawn else ['--to', target, '--assignee-title', 'Original']
+            with patch.object(cli, '_ls_endpoint'), patch.object(cli, '_send_agentapi_message', side_effect=send) as deliver, \
+                    patch.object(cli, '_call_conversation_service', side_effect=create):
+                self.assertEqual(cli.main(['--file', str(path), 'dispatch', item['id'], *destination]), 0)
+                self.assertEqual(deliver.call_count, 0 if spawn else 1)
+            doc = cli._read_doc(path)
+            saved = doc['items'][0]
+            self.assertEqual((saved['status'], saved['assigneeConversationId']), ('done', other))
+            self.assertTrue(saved['completedAt'])
+            self.assertEqual(saved['reports'][0]['message'], 'Completed')
+            self.assertEqual(saved['dispatchCount'], 1)
+            self.assertEqual(doc['events'][0]['toConversationId'], target)
+            self.assertEqual(doc['events'][0]['status'], 'done')
+
+    def test_reopen_on_full_board_does_not_evict_or_exceed_active_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'todos.json'
+            path.write_text(json.dumps({'schema': 1, 'items': [
+                {'id': f'item{i}', 'title': f'Task {i}', 'done': i >= 199} for i in range(300)]}))
+            self.assertEqual(self._run_cli('undone', 'item199', todos_file=path).returncode, 0)
+            self.assertEqual(len(json.loads(path.read_text())['items']), 300)
+            for command in [('undone', 'item200'), ('report', 'item200', '--status', 'review', '--message', 'check'),
+                            ('assign', 'item200', '--clear', '--status', 'todo')]:
+                result = self._run_cli(*command, todos_file=path)
+                self.assertIn('Todo list is full', result.stderr)
 
     def test_add_list_done_undone_remove_and_clear_done(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -73,20 +73,21 @@ try{
  assert.equal(await page.locator('#usage-intro').isVisible(),true);assert.notEqual(await page.evaluate(()=>testPrefs.usageGuideDismissed),true);
  await page.evaluate(()=>window.failGuideSave=false);await page.locator('#usage-intro-done').click();await page.waitForFunction(()=>testPrefs.usageGuideDismissed===true);assert.equal(await page.locator('#usage-intro').isVisible(),false);
  await page.evaluate(`window.__agPulseDispose();(${extract(sources[2])})();`);await page.locator('[data-card=cache]').click();await page.locator('#open-usage').click();assert.equal(await page.locator('#usage-intro').isVisible(),false,'A fresh renderer restores onboarding completion');
- // Pointer dismissal restores the chip's focus without pinning its hover
- // card. Keyboard dismissal must still return an operable keyboard focus.
+ // Returning from the dashboard restores focus to its visible trigger without toggling it.
+ const cacheChip=page.locator('[data-card=cache]'),cacheCard=page.locator('#cache-card');
  await page.locator('#usage-dashboard #close').click();await page.mouse.move(80,80);await page.waitForTimeout(450);
- assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),true,'Pointer modal close must not reopen/pin the hover card');
- await page.locator('[data-card=cache]').hover();await page.waitForTimeout(350);assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),false);
- await page.mouse.move(80,80);await page.waitForTimeout(450);assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),true,'Hover must auto-dismiss after returning from usage');
- await page.locator('[data-card=cache]').click();await page.mouse.move(80,80);await page.waitForTimeout(450);assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),true,'Pointer-focused chip must not pin the card');
- await page.keyboard.press('Tab');await page.locator('[data-card=cache]').focus();
- assert.equal(await page.locator('[data-card=cache]').evaluate(n=>n.matches(':focus-visible')),true);
- assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),false,'Keyboard focus opens the card');
- await page.locator('#open-usage').focus();await page.keyboard.press('Enter');await page.keyboard.press('Escape');await page.waitForTimeout(450);
- assert.equal(await page.locator('[data-card=cache]').evaluate(n=>n.getRootNode().activeElement===n&&n.matches(':focus-visible')),true,'Escape restores keyboard focus');
- assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),false,'Keyboard-returned card remains operable');
- await page.locator('.editor').click();await page.waitForTimeout(450);assert.equal(await page.locator('#cache-card').evaluate(n=>n.hidden),true,'Leaving keyboard focus dismisses the card');
+ assert.equal(await cacheCard.isVisible(),false);
+ assert.ok(await cacheChip.evaluate(n=>n.getRootNode().activeElement===n));
+ await cacheChip.hover();await page.waitForTimeout(350);assert.equal(await cacheCard.isVisible(),false);
+ await cacheChip.click();await page.mouse.move(80,80);await page.waitForTimeout(450);
+ assert.equal(await cacheCard.isVisible(),true,'Click pins the card');
+ await page.locator('#open-usage').focus();await page.keyboard.press('Enter');
+ await page.locator('#usage-dashboard').waitFor({state:'visible'});
+ await page.keyboard.press('Escape');await page.waitForTimeout(450);
+ assert.equal(await cacheChip.evaluate(n=>n.getRootNode().activeElement===n&&n.matches(':focus-visible')),true,'Escape restores keyboard focus');
+ assert.equal(await cacheCard.isVisible(),false);
+ await page.keyboard.press('Enter');assert.equal(await cacheCard.isVisible(),true,'Keyboard can reopen the card');
+ await page.locator('.editor').click();assert.equal(await cacheCard.isVisible(),false,'Outside click dismisses the card');
  await page.locator('[data-card=cache]').click();await page.locator('#open-usage').click();
  // The dashboard is account-level: underlying composer visibility or a
  // temporary missing snapshot must not close it or retain stale account data.
@@ -172,5 +173,5 @@ try{
  await page.locator('#locale').click();await page.locator('[data-language-menu] [data-language="zh-CN"]').click();await page.waitForTimeout(150);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing language resets the introduction');
  await page.locator('#usage-intro-done').click();await page.evaluate(()=>document.documentElement.style.setProperty('--primary','#46895e'));await page.waitForTimeout(400);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing theme resets the introduction');
  await page.waitForTimeout(3500);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Polling must not dismiss a replayed introduction');
- assert.deepEqual(errors,[]);console.log(JSON.stringify({host:ide?'ide':'desktop',trustedTypes:ide,checks:'Usage entry and onboarding persistence/retry/local replay; hover dismissal and keyboard return; themed year menu; stable frame; heatmap and model chart/filter; polling; language/theme; narrow layout; account isolation; missing snapshots and composer replacement',passed:true}));
+ assert.deepEqual(errors,[]);console.log(JSON.stringify({host:ide?'ide':'desktop',trustedTypes:ide,checks:'Usage entry and onboarding persistence/retry/local replay; pinned card and keyboard return; themed year menu; stable frame; heatmap and model chart/filter; polling; language/theme; narrow layout; account isolation; missing snapshots and composer replacement',passed:true}));
 }finally{await browser.close();await new Promise(r=>server.close(r));}

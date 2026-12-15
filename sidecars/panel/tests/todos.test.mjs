@@ -502,3 +502,17 @@ test('RuntimeUi passes todosRevision and todosToday through validatedInput for d
   assert.match(lastPayload, /"todosUnchanged":true/);
   await ui.stop();
 });
+
+test('reopening never evicts archived items or exceeds the active limit', async t => {
+  const file = join(await makeTempDir(t), 'todos.json');
+  const store = new TodoStore({ file });
+  const items = Array.from({ length: 300 }, (_, i) => ({ id: 'task' + i, title: 'Item ' + i, done: i >= 199 }));
+  await writeFile(file, JSON.stringify({ schema: 1, items }));
+  const reopened = await store.apply({ action: 'toggle', id: 'task199', done: false });
+  assert.equal(reopened.items.length, 300);
+  assert.equal(reopened.activeCount, 200);
+  for (const action of ['toggle', 'update', 'setStatus', 'assign', 'report']) {
+    await assert.rejects(store.apply({ action, id: 'task200', status: 'todo', done: false, message: 'resume' }), /Todo list is full/);
+  }
+  assert.equal((await store.get()).revision, reopened.revision);
+});
