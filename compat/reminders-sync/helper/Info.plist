@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleExecutable</key>
+	<string>PulseRemindersSync</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.antigravity.pulse.reminders-sync</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>PulseRemindersSync</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>PulseRemindersSync 仅访问你专用的「Pulse待办」提醒事项列表，用于与 Antigravity Pulse 黑板进行双向打勾同步，不会读取或修改其他列表。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>PulseRemindersSync 仅访问你专用的「Pulse待办」提醒事项列表，用于与 Antigravity Pulse 黑板进行双向打勾同步，不会读取或修改其他列表。</string>
+</dict>
+</plist>

@@ -1,6 +1,6 @@
 # Antigravity Pulse (Shared Blackboard, Multi-Chat Dispatch, Quota Monitor & Localization)
 
-适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.39.0`）的**右侧原生共享任务黑板（总控跨对话派发）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件，基于 MIT 协议开源。
+适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.43.0`）的**右侧原生共享任务黑板（总控跨对话派发 + macOS 苹果提醒事项 iCloud 双向同步）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件。
 
 ## 核心特性
 
@@ -16,7 +16,9 @@
    - 后台自动检测中文提问并通过宿主本地接口根据对话意图重命名为精炼中文标题（不覆盖历史与手动修改标题）。
 4. **非侵入式宿主界面实时汉化**
    - 通过现有 CDP 运行时注入通道安全实现 Antigravity 宿主英文界面、设置项与动态状态的实时中文化（支持 `zh-CN` / `zh-TW` / `en` 随时切换还原），不修改 `app.asar`，自动避开代码块、对话正文及模型标识。
-5. **默认开启的后台静默自动更新**
+5. **macOS 苹果「提醒事项（Reminders）」iCloud 双向同步（可选启用）**
+   - 原生 Swift `EventKit` + Python 三路合并引擎（[`compat/reminders-sync/`](compat/reminders-sync/README.md)），底层硬隔离仅访问专用 `Pulse待办` iCloud 列表；在 iPhone / Apple Watch / Mac「提醒事项」随手打勾或新建提醒，20 秒内自动同步回反重力共享黑板。
+6. **默认开启的后台静默自动更新**
    - 内置常驻 Sidecar 自动更新巡检与独立后台更新守护程序（`compat/auto-updater.py`），自动校验 SHA-256 下载并原子替换新版本，等待 AI 空闲后热重载生效。
 
 ---
@@ -57,6 +59,8 @@ python3 manage.py todo list                      # 查看未完成待办事项
 python3 manage.py todo add "整理发布说明" --group 发布 --priority high
 python3 manage.py todo done <id>                 # 标记待办完成
 python3 manage.py todo clear-done --keep-days 7  # 清理 7 天前的历史已完成待办（省略参数则全清）
+python3 manage.py reminders enable               # (macOS) 一键授权并启用苹果「提醒事项」双向同步
+python3 manage.py reminders status               # 查看苹果「提醒事项」同步状态
 python3 manage.py auto-update --force            # 立即手动触发一次自动更新检查与升级
 python3 manage.py disable / enable               # 临时停用 / 重新启用插件
 ./uninstall.sh                                   # 完整卸载插件（Windows 执行 .\uninstall.ps1）

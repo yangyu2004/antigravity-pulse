@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0 — 2026-12-23
+
+- **新增 macOS 苹果「提醒事项（Apple Reminders）」iCloud 三路双向同步引擎（`compat/reminders-sync/` & `manage.py reminders`）**：
+  - **独立 EventKit 辅助应用（`helper/main.swift`）与单列表硬隔离锁**：原生 Swift `EventKit` 编译为无 Dock 图标应用 `PulseRemindersSync.app`（`LSUIElement`），在底层强校验目标列表标题必须为 `Pulse待办`（跨其他个人提醒列表的读、写、删请求一律以 `calendar_guard_failed` 拒绝）；直接由 `.app` 承接 `launchd` 每 20 秒后台调度，保证 macOS 14+ `NSRemindersFullAccessUsageDescription` TCC 权限责任链稳定不掉权。
+  - **三路（3-Way Merge）双向打勾与元数据同步（`sync_engine.py`）**：
+    - **Pulse → 提醒事项**：自动同步未完成待办标题、`[阻塞]`/`[待验收]` 状态前缀、备注与最新汇报、纯日期 `YYYY-MM-DD`（不附加闹钟打扰）、高/普通/低优先级映射、完成状态及删除（首次启用自动跳过历史已归档项）。
+    - **提醒事项 → Pulse**：在 iPhone / iPad / Apple Watch / Mac「提醒事项」的 `Pulse待办` 列表中勾选完成、取消勾选或直接新建提醒，20 秒内经官方 `compat/todo-cli.py` 自动同步回 Pulse 共享黑板并回填唯一 `[pulse:<id>]` 锚点，同时保留用户在提醒事项备注中手写追加的自定义行。
+    - **防误删与熔断保护**：删除与状态改写强制核对唯一精确锚点 `[pulse:<id>]`；单轮删除达到 10 条自动触发 `mass_delete_blocked` 熔断；同步状态与日志全程 `0600` / `0700` 原子落盘、`fcntl.flock` 防重入与 1 MiB 自动滚动截断。
+  - **一键生命周期管理与 33 项离线回归单测**：`manage.py` 新增 `python3 manage.py reminders <enable|status|sync|dry-run|disable>` 子命令（自动兼容并复用本机已授权的 LaunchAgent 标签）；新增 `tests/test_reminders_sync.py` 覆盖首次同步、双向打勾、并发冲突合并、锚点防劫持与批量误删熔断等 33 项单测；已在 macOS Antigravity `2.43.0` 实机验证。
+
 ## 0.12.1 — 2026-12-15
 
 - 共享黑板派发前核对任务状态和目标对话。发送过程中收到完成汇报或重新指派时，面板和 CLI 保留最新状态，并记录本次派发。

@@ -232,8 +232,13 @@ def install(panel_only=False, legacy_loader=False, auto_update=None):
         if source.resolve() == target.resolve():
             continue
         if source.is_dir():
-            shutil.copytree(source, target, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.log', '.data', 'node_modules', 'data', 'history-v1', 'sdk'))
+            base_ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.log', '.data', 'node_modules', 'data', 'history-v1', 'sdk')
+            def _ignore_runtime(directory, contents, _src=source, _base=base_ignore):
+                ignored = set(_base(directory, contents))
+                if Path(directory).resolve() == (_src / 'reminders-sync').resolve():
+                    ignored.update({'bin', 'state', 'logs'} & set(contents))
+                return ignored
+            shutil.copytree(source, target, dirs_exist_ok=True, ignore=_ignore_runtime)
         else:
             shutil.copy2(source, target)
     if legacy_loader:
@@ -578,15 +583,155 @@ def package(output=None):
                 raise RuntimeError(f'Required release file missing: {name}')
             files = sorted(path.rglob('*')) if path.is_dir() else [path]
             for file in files:
-                if not file.is_file() or any(p in IGNORED for p in file.relative_to(SOURCE).parts):
+                rel = file.relative_to(SOURCE)
+                if not file.is_file() or any(p in IGNORED for p in rel.parts):
+                    continue
+                if len(rel.parts) >= 3 and rel.parts[:2] == ('compat', 'reminders-sync') and rel.parts[2] in {'bin', 'state', 'logs'}:
                     continue
                 if file.suffix in {'.log', '.pyc'}:
                     continue
-                bundle.write(file, Path('antigrative-dashboard') / file.relative_to(SOURCE))
+                bundle.write(file, Path('antigrative-dashboard') / rel)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     output.with_suffix('.zip.sha256').write_text(f'{digest}  {output.name}\n', encoding='utf-8')
     print('Package:', output)
     print('SHA256:', digest)
+
+def _reminders_sync_dir():
+    local_dir = SOURCE / 'compat' / 'reminders-sync'
+    return local_dir if local_dir.is_dir() else (PLUGIN / 'compat' / 'reminders-sync')
+
+
+def _detect_reminders_agent(runtime_bin):
+    agents_dir = HOME / 'Library' / 'LaunchAgents'
+    if agents_dir.is_dir():
+        for plist_file in sorted(agents_dir.glob('*.plist')):
+            try:
+                with plist_file.open('rb') as fh:
+                    doc = plistlib.load(fh)
+                pargs = doc.get('ProgramArguments') or []
+                label = doc.get('Label') or ''
+                if isinstance(pargs, list) and pargs and pargs[0] == str(runtime_bin) and isinstance(label, str) and label:
+                    return label, plist_file
+            except Exception:
+                continue
+    env_label = (os.environ.get('PULSE_REMINDERS_BUNDLE_ID') or '').strip()
+    if env_label:
+        cand = agents_dir / f'{env_label}.plist'
+        return env_label, (cand if cand.is_file() else None)
+    info_plist = runtime_bin.parent.parent / 'Info.plist'
+    if info_plist.is_file():
+        try:
+            with info_plist.open('rb') as fh:
+                info_doc = plistlib.load(fh)
+            bid = (info_doc.get('CFBundleIdentifier') or '').strip()
+            if bid:
+                cand = agents_dir / f'{bid}.plist'
+                return bid, (cand if cand.is_file() else None)
+        except Exception:
+            pass
+    default_label = 'com.antigravity.pulse.reminders-sync'
+    default_plist = agents_dir / f'{default_label}.plist'
+    return default_label, (default_plist if default_plist.is_file() else None)
+
+
+def _print_utf8(text):
+    if hasattr(sys.stdout, 'reconfigure'):
+        try:
+            sys.stdout.reconfigure(encoding='utf-8')
+            print(text)
+            return
+        except Exception:
+            pass
+    sys.stdout.buffer.write((text + '\n').encode('utf-8'))
+    sys.stdout.buffer.flush()
+
+
+def reminders_command(subaction, allow_mass_delete=False):
+    runtime_dir = HOME / 'Library' / 'Application Support' / 'PulseRemindersSync'
+    runtime_app = runtime_dir / 'PulseRemindersSync.app'
+    runtime_bin = runtime_app / 'Contents' / 'MacOS' / 'PulseRemindersSync'
+    runtime_engine = runtime_dir / 'sync_engine.py'
+    state_file = runtime_dir / 'state' / 'sync_state.json'
+    log_dir = runtime_dir / 'logs'
+    log_file = log_dir / 'sync.log'
+
+    if subaction == 'status':
+        supported = sys.platform == 'darwin'
+        label, plist_file = _detect_reminders_agent(runtime_bin) if supported else ('com.antigravity.pulse.reminders-sync', None)
+        loaded = False
+        if supported and plist_file is not None:
+            probe = subprocess.run(
+                ['launchctl', 'print', f'gui/{os.getuid()}/{label}'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            loaded = probe.returncode == 0
+        state_doc = json_read(state_file, default={}, ignore_errors=True) if state_file.is_file() else {}
+        mappings = state_doc.get('mappings') if isinstance(state_doc.get('mappings'), dict) else {}
+        payload = {
+            'supported': supported,
+            'runtimeDirectory': str(runtime_dir),
+            'appInstalled': runtime_bin.is_file(),
+            'engineInstalled': runtime_engine.is_file(),
+            'launchAgentInstalled': plist_file is not None,
+            'launchAgentLoaded': loaded,
+            'label': label,
+            'listName': state_doc.get('listName') or 'Pulse待办',
+            'listId': state_doc.get('listId'),
+            'lastSyncAt': state_doc.get('lastSyncAt'),
+            'lastAuthStatus': state_doc.get('lastAuthStatus'),
+            'mappedCount': len(mappings),
+        }
+        _print_utf8(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if sys.platform != 'darwin':
+        raise RuntimeError('Apple Reminders bidirectional sync is only supported on macOS 14+.')
+
+    sync_dir = _reminders_sync_dir()
+    if subaction == 'enable':
+        return subprocess.run(['bash', str(sync_dir / 'scripts' / 'authorize_and_enable.sh')], check=False).returncode
+    if subaction == 'disable':
+        return subprocess.run(['bash', str(sync_dir / 'scripts' / 'disable_and_uninstall.sh')], check=False).returncode
+    if subaction in ('sync', 'dry-run'):
+        if not runtime_bin.is_file() or not runtime_engine.is_file():
+            raise RuntimeError('Reminders sync runtime is not installed yet. Run: python3 manage.py reminders enable')
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        res_tmp = state_file.parent / f'.result.{os.getpid()}.{uuid.uuid4().hex[:8]}.json'
+        try:
+            cmd = [
+                'open', '-W', '-n', '-a', str(runtime_app), '--args', 'run-sync',
+                f'--python={sys.executable}',
+                f'--engine={runtime_engine}',
+                f'--state-file={state_file}',
+                f'--log-file={log_file}',
+                f'--log-dir={log_dir}',
+                '--dry-run' if subaction == 'dry-run' else '--once',
+                '--json',
+                f'--result-file={res_tmp}',
+            ]
+            if allow_mass_delete and subaction == 'sync':
+                cmd.insert(-2, '--allow-mass-delete')
+            state_doc = json_read(state_file, default={}, ignore_errors=True) if state_file.is_file() else {}
+            if isinstance(state_doc.get('listId'), str) and state_doc['listId'].strip():
+                cmd.insert(-3, f"--list-id={state_doc['listId'].strip()}")
+            rc = subprocess.run(cmd, check=False).returncode
+            if not res_tmp.is_file() or res_tmp.stat().st_size == 0:
+                raise RuntimeError('PulseRemindersSync did not return a result file.')
+            out = res_tmp.read_text(encoding='utf-8').strip()
+            if out:
+                _print_utf8(out)
+            parsed = json_read(res_tmp, default={}, ignore_errors=True)
+            if isinstance(parsed, dict) and parsed.get('ok') is False:
+                return 1
+            return rc
+        finally:
+            if res_tmp.exists():
+                try:
+                    res_tmp.unlink()
+                except OSError:
+                    pass
+    raise RuntimeError(f'Unknown reminders subcommand: {subaction}')
+
 
 def main():
     global APP
@@ -612,6 +757,9 @@ def main():
     p.add_argument('--node', help='Node.js 20+ executable (defaults to PATH)')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'), help='Override shared desktop language choice')
     for action in ('uninstall-cli', 'status-cli'): sub.add_parser(action)
+    p = sub.add_parser('reminders', help='Manage macOS Apple Reminders (Pulse待办) bidirectional sync')
+    p.add_argument('subaction', nargs='?', default='status', choices=('status', 'enable', 'disable', 'sync', 'dry-run'))
+    p.add_argument('--allow-mass-delete', action='store_true', help='Override >=10 remote delete circuit breaker when todos list is emptied')
     p = sub.add_parser('package'); p.add_argument('--output')
     args = parser.parse_args()
     if args.action == 'install' and args.app_path:
@@ -637,6 +785,7 @@ def main():
         elif args.action == 'status': status()
         elif args.action == 'launch': launch(args.restart)
         elif args.action == 'install-launcher': install_launcher()
+        elif args.action == 'reminders': return reminders_command(args.subaction, allow_mass_delete=args.allow_mass_delete)
         elif args.action == 'package': package(args.output)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f'Antigrative Dashboard: {error}', file=sys.stderr)

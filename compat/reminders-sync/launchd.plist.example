@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 参考模板：请通过 python3 manage.py reminders enable 或 scripts/authorize_and_enable.sh 动态生成并安装。 -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.antigravity.pulse.reminders-sync</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.antigravity.pulse.reminders-sync</string>
+	</array>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__HOME__/Library/Application Support/PulseRemindersSync/PulseRemindersSync.app/Contents/MacOS/PulseRemindersSync</string>
+		<string>run-sync</string>
+		<string>--python=/usr/bin/python3</string>
+		<string>--engine=__HOME__/Library/Application Support/PulseRemindersSync/sync_engine.py</string>
+		<string>--state-file=__HOME__/Library/Application Support/PulseRemindersSync/state/sync_state.json</string>
+		<string>--log-file=__HOME__/Library/Application Support/PulseRemindersSync/logs/sync.log</string>
+		<string>--log-dir=__HOME__/Library/Application Support/PulseRemindersSync/logs</string>
+		<string>--once</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__HOME__/Library/Application Support/PulseRemindersSync</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<key>LANG</key>
+		<string>zh_CN.UTF-8</string>
+		<key>LC_ALL</key>
+		<string>zh_CN.UTF-8</string>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>20</integer>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Application Support/PulseRemindersSync/logs/launchd.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Application Support/PulseRemindersSync/logs/launchd.err.log</string>
+</dict>
+</plist>

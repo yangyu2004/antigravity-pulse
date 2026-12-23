@@ -1,18 +1,19 @@
-# Antigravity Pulse v0.12.0
+# Antigravity Pulse v0.13.0
 
-全面适配 **Antigravity `2.39.0`**（原生右侧 Tab 动态角标、Gemini 4 模型族识别、节日雪花装饰层避让与新版概览面板汉化），并针对连续多日高频重度使用暴露出的真实痛点进行系统性打磨。
+新增 **macOS 苹果系统「提醒事项（Apple Reminders）」iCloud 三路双向同步**：把 Antigravity Pulse 共享黑板上的待办实时同步到 Mac / iPhone / iPad / Apple Watch 的「提醒事项」`Pulse待办` 列表，手机或手表上随手打勾、新建提醒，20 秒内自动回到反重力黑板。
 
 ## 核心亮点 (Highlights)
 
-- **Antigravity `2.39.0` 原生适配**：
-  - **右侧标签页实时角标（`setTabTitle`）**：按优先级在右侧栏标签直接显示 `Pulse · ⚠延期 N` / `Pulse · 今日 N` / `Pulse · 今日 ✓`，不切面板也能掌控全局。
-  - **Gemini 4 模型族与节日雪花适配**：支持 `Gemini 4 Argon / Carbon / Hydrogen / Neon`（含 `XHigh` 档位）与 `gemini-3.8-flash-tiered` 名称归一化；底栏密度探测自动忽略 `2.39.0` 输入框节日雪花装饰层；补齐右侧 `Overview` 概览面板、节日开关、`/btw` 模型说明与 `Turbo` 权限预设简繁汉化。
-- **日常高频痛点深度清理**：
-  - **告别「僵尸分组」与 200 条容量撞墙**：未完成视图自动隐藏无活跃任务的历史归档分组并显示各组未完成数；总容量升至 `300` 条（满额自动滚动淘汰最早已完成项，活跃上限 `200` 条），`todo-cli.py clear-done` 新增 `--keep-days <N>` / `--before <YYYY-MM-DD>`；底栏启用 `todosRevision` + `todosToday` 增量轮询，日常空转 JSON 传输开销降低约 99%。
-  - **黑板每日效率三件套**：新增全宽实时搜索栏（支持标题/分组/会话/汇报检索及跨日期命中提示）、今日卡片一键 `↪ 推到明天`、以及识别到新一日 `YYYYMMDD【总控】` 对话时的 `⚡ 切换` 一键换班提示。
-  - **中文标题自动重命名自愈**：不再向服务端写入 `新建中文对话` 占位符，扫描窗口扩展至 192KB，并自动分批自愈历史卡在 `新建中文对话` 的会话。
+- **Apple Reminders ↔ Pulse 三路双向同步（macOS 14+）**：
+  - **Pulse → 提醒事项**：自动同步未完成任务的标题、`[阻塞]` / `[待验收]` 前缀、备注与最新汇报、计划日期（纯日期组件不响闹钟）、高/中/低优先级以及完成/删除状态；首次启用自动跳过历史旧完成项。
+  - **iPhone / Apple Watch / Mac 提醒事项 → Pulse**：在 `Pulse待办` 列表中打勾完成、取消完成或直接新建待办，自动通过 `todo-cli.py` 回写到 Pulse 黑板（默认归入 `提醒事项` 分组），并保留你在提醒事项备注中手写追加的内容。
+- **单列表硬隔离 + 独立 `.app` TCC 权限链 + 防误删熔断**：
+  - 原生 Swift `EventKit` 辅助程序在底层硬锁定仅允许访问 `Pulse待办` 列表，绝不触碰任何其他个人提醒列表。
+  - 删除与完成态变更强制校验唯一 `[pulse:<id>]` 锚点，单轮待删 `>= 10` 条自动触发 `mass_delete_blocked` 熔断；状态与日志均以 `0600` 私密权限原子落盘。
+- **一键启用与状态管理**：
+  - 新增 `python3 manage.py reminders enable | status | sync | dry-run | disable` 命令，随插件安装与后台自动更新同步下发至 `compat/reminders-sync/`；已在 macOS Antigravity `2.43.0` 实机验证并通过 33 项双向同步回归单测。
 
 ## 安装与升级 (Install / Update)
 
-- **Antigravity 桌面端**：已安装 `v0.9.2+` 的用户将自动后台静默升级到 `v0.12.0`；本地仓库可执行 `python3 manage.py install` 立即热更新，并在右侧插件栏查看 **Antigravity Pulse** 标签页。
-- **独立版 Antigravity IDE**：通过 **Install from VSIX…** 安装 `antigrative-dashboard-ide-0.12.0.vsix`。
+- **Antigravity 桌面端**：已安装 `v0.9.2+` 的用户将自动后台静默升级到 `v0.13.0`；启用苹果提醒事项同步可在仓库或插件目录运行 `python3 manage.py reminders enable`（或 `bash ~/.gemini/config/plugins/antigravity-pulse/compat/reminders-sync/scripts/authorize_and_enable.sh`）。
+- **独立版 Antigravity IDE**：通过 **Install from VSIX…** 安装 `antigrative-dashboard-ide-0.13.0.vsix`。

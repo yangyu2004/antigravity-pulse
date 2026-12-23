@@ -1,7 +1,7 @@
 {
   "name": "antigravity-pulse",
   "display_name": "Antigravity Pulse",
-  "description": "右侧原生共享任务黑板（按日/周视图排期、延期加重警示与总控跨对话派发，零调试端口依赖）、全局待办清单、Token 吞吐率/缓存/上下文与配额监控及界面汉化。",
-  "version": "0.12.1",
+  "description": "右侧原生共享任务黑板（按日/周视图排期、延期加重警示、总控跨对话派发与 macOS 苹果提醒事项 iCloud 双向同步，零调试端口依赖）、全局待办清单、Token 吞吐率/缓存/上下文与配额监控及界面汉化。",
+  "version": "0.13.0",
   "logo": "assets/logo.svg"
 }

@@ -9,3 +9,6 @@ dist/
 *.original
 settings.json
 patch.json
+compat/reminders-sync/bin/
+compat/reminders-sync/state/
+compat/reminders-sync/logs/
