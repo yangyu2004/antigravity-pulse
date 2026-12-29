@@ -49,6 +49,8 @@ class TodoCliTests(unittest.TestCase):
                                cwd=ROOT, check=True, timeout=15)
 
             def create(method, body):
+                if method == 'GetConversation':
+                    return {}
                 self.assertEqual(method, 'CreateConversation')
                 self.assertIn(item['id'], body['prompt'][0]['text'])
                 send()
@@ -124,8 +126,20 @@ class TodoCliTests(unittest.TestCase):
 
             r_rm = self._run_cli('remove', item2['id'], '--json', todos_file=target)
             self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
+            self.assertTrue(json.loads(r_rm.stdout)['softDeleted'])
             r_empty = self._run_cli('list', '--all', '--json', todos_file=target)
             self.assertEqual(len(json.loads(r_empty.stdout)['items']), 0)
+            self.assertEqual(json.loads(r_empty.stdout)['trashCount'], 1)
+
+            # Restore soft-deleted item via prefix, then soft-delete and empty trash
+            r_rest = self._run_cli('restore', item2['id'][:4], '--json', todos_file=target)
+            self.assertEqual(r_rest.returncode, 0, r_rest.stderr)
+            self.assertEqual(json.loads(r_rest.stdout)['item']['title'], '补写用户文档')
+            self._run_cli('remove', item2['id'], todos_file=target)
+            r_trash = self._run_cli('trash', '--json', todos_file=target)
+            self.assertEqual(json.loads(r_trash.stdout)['trashCount'], 1)
+            r_emp_trash = self._run_cli('trash', '--empty', '--json', todos_file=target)
+            self.assertEqual(json.loads(r_emp_trash.stdout)['emptied'], 1)
 
     def test_sync_batch_and_ambiguous_prefix_protection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -508,6 +522,180 @@ class TodoCliTests(unittest.TestCase):
             doc_after_clr = json.loads(file.read_text(encoding='utf-8'))
             done_remaining = [x['id'] for x in doc_after_clr['items'] if x['done']]
             self.assertEqual(done_remaining, ['recent01'])
+
+    def test_mechanical_verify_gate_3_strike_circuit_breaker_human_tier_and_accept_archive(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        coord_id = '11111111-1111-1111-1111-111111111111'
+        worker_id = '22222222-2222-2222-2222-222222222222'
+        spawned_id = '44444444-4444-4444-4444-444444444444'
+        rpc_calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                rpc_calls.append((self.path, body))
+                if self.path.endswith('/GetConversation'):
+                    resp = {
+                        'id': body.get('conversationId'),
+                        'annotations': {'title': '20261228【总控】'},
+                        'metadata': {'projectId': 'proj-shared-777'},
+                        'state': {'runState': 'RUN_STATE_IDLE'},
+                    }
+                elif self.path.endswith('/CreateConversation'):
+                    resp = {
+                        'conversation': {
+                            'id': spawned_id,
+                            'annotations': {'title': body.get('title', '')},
+                            'metadata': {'projectId': body.get('projectId', '')},
+                            'state': {'runState': 'RUN_STATE_RUNNING'},
+                        }
+                    }
+                elif self.path.endswith('/UpdateConversation'):
+                    resp = {'id': body.get('conversationId'), 'annotations': body.get('annotations', {})}
+                else:
+                    resp = {}
+                raw = json.dumps(resp).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                file = tmp_path / 'todos.json'
+                flag_file = tmp_path / 'gate_ok.txt'
+                agentapi_log = tmp_path / 'agentapi.jsonl'
+                fake_exe = tmp_path / 'fake_agentapi.py'
+                fake_exe.write_text(
+                    '#!/usr/bin/env python3\n'
+                    'import json, sys\n'
+                    f'with open({str(agentapi_log)!r}, "a", encoding="utf-8") as fh:\n'
+                    '    fh.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")\n',
+                    encoding='utf-8',
+                )
+                fake_exe.chmod(0o755)
+                csrf_secret = 'superSecretCsrfToken12345'
+                env = {
+                    **os.environ,
+                    'ANTIGRAVITY_LS_ADDRESS': f'127.0.0.1:{port}',
+                    'ANTIGRAVITY_CSRF_TOKEN': csrf_secret,
+                    'ANTIGRAVITY_AGENTAPI_EXE': str(fake_exe),
+                    'ANTIGRAVITY_CONVERSATION_ID': coord_id,
+                }
+                # Simulate real Antigravity standalone conversation shell sentinel ('outside-of-project')
+                # to prove automatic inheritance from coordinator still works!
+                env['ANTIGRAVITY_PROJECT_ID'] = 'outside-of-project'
+
+                subprocess.run([sys.executable, str(CLI), '--file', str(file), 'coordinator', 'set', '--current'], check=True, env=env, capture_output=True)
+
+                # Verify Cmd checks flag_file AND tries to echo $ANTIGRAVITY_CSRF_TOKEN + CJK-adjacent sk-* + JSON quoted token
+                fake_sk = 'sk-proj-' + 'SecretKey9876543210abcdef'
+                fake_jkey = 'tok' + 'en'
+                fake_jval = 'json' + 'Secret123'
+                vcmd = f'{sys.executable} -c "import os, pathlib, sys; p=pathlib.Path({str(flag_file)!r}); print(\'密钥{fake_sk} {chr(123)}\\\"{fake_jkey}\\\": \\\"{fake_jval}\\\"{chr(125)} env=\'+os.environ.get(\'ANTIGRAVITY_CSRF_TOKEN\',\'CLEAN\')); sys.exit(0 if p.exists() else 1)"'
+
+                # Dispatch new verify-tier task spawning new worker conversation -> MUST inherit proj-shared-777
+                r_disp = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'dispatch',
+                    '--title', '自动验真闭环任务', '--tier', 'verify', '--verify-cmd', vcmd, '--max-retries', '3',
+                    '--new-title', '【子对话】验真测试', '--json',
+                ], capture_output=True, text=True, env=env)
+                self.assertEqual(r_disp.returncode, 0, r_disp.stderr)
+                todo_id = json.loads(r_disp.stdout)['todoId']
+                create_bodies = [b for p, b in rpc_calls if p.endswith('/CreateConversation')]
+                self.assertEqual(create_bodies[0].get('projectId'), 'proj-shared-777')
+
+                worker_env = {**env, 'ANTIGRAVITY_CONVERSATION_ID': spawned_id}
+
+                # P1-3: Direct `todo-cli.py done <id>` MUST NOT bypass unverified verifyCmd gate!
+                r_bypass = subprocess.run([sys.executable, str(CLI), '--file', str(file), 'done', todo_id], capture_output=True, text=True, env=worker_env)
+                self.assertNotEqual(r_bypass.returncode, 0)
+                self.assertIn('unverified gate', r_bypass.stderr)
+
+                # Strike 1 & Strike 2: verification fails -> exit code 2, stays in_progress, secrets scrubbed!
+                for expected_retry in (1, 2):
+                    r_fail = subprocess.run([
+                        sys.executable, str(CLI), '--file', str(file), 'report', todo_id,
+                        '--status', 'done', '--message', '我以为改好了', '--notify-coordinator', '--json',
+                    ], capture_output=True, text=True, env=worker_env)
+                    self.assertEqual(r_fail.returncode, 2)
+                    payload = json.loads(r_fail.stdout)
+                    self.assertFalse(payload['verified'])
+                    self.assertFalse(payload['circuitBroken'])
+                    self.assertEqual(payload['retryCount'], expected_retry)
+                    self.assertEqual(payload['item']['status'], 'in_progress')
+                    self.assertFalse(payload['item']['done'])
+                    summary = payload['item']['lastVerify']['summary']
+                    self.assertNotIn('SecretKey9876543210', summary)
+                    self.assertNotIn('jsonSecret123', summary)
+                    self.assertNotIn(csrf_secret, summary)
+                    self.assertIn('env=CLEAN', summary)
+
+                # Strike 3: hits maxRetries=3 -> circuit breaker trips to 'blocked' & alerts coordinator!
+                r_trip = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'report', todo_id,
+                    '--status', 'done', '--message', '第三次盲试', '--notify-coordinator', '--json',
+                ], capture_output=True, text=True, env=worker_env)
+                self.assertEqual(r_trip.returncode, 2)
+                trip_data = json.loads(r_trip.stdout)
+                self.assertTrue(trip_data['circuitBroken'])
+                self.assertEqual(trip_data['item']['status'], 'blocked')
+                self.assertTrue(trip_data['notified'])
+
+                # Now satisfy the verification gate -> report --status done passes!
+                flag_file.write_text('ok', encoding='utf-8')
+                r_pass = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'report', todo_id,
+                    '--status', 'done', '--message', '根因已修复并通过校验', '--notify-coordinator', '--json',
+                ], capture_output=True, text=True, env=worker_env)
+                self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
+                pass_data = json.loads(r_pass.stdout)
+                self.assertTrue(pass_data['verified'])
+                self.assertEqual(pass_data['item']['status'], 'done')
+                self.assertTrue(pass_data['item']['done'])
+                self.assertEqual(pass_data['item']['retryCount'], 0)
+
+                # Human-tier task: report --status done caps at 'review', then accept --archive closes & archives spawned_id!
+                r_hum = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'add', '线上生产发布',
+                    '--tier', 'human', '--assignee', spawned_id, '--json',
+                ], capture_output=True, text=True, env=env)
+                hum_id = json.loads(r_hum.stdout)['item']['id']
+                r_hum_rep = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'report', hum_id,
+                    '--status', 'done', '--message', '预检通过申请发布', '--json',
+                ], capture_output=True, text=True, env=worker_env)
+                self.assertEqual(r_hum_rep.returncode, 0)
+                hum_rep_data = json.loads(r_hum_rep.stdout)
+                self.assertTrue(hum_rep_data.get('awaitingHumanApproval'))
+                self.assertEqual(hum_rep_data['item']['status'], 'review')
+                self.assertFalse(hum_rep_data['item']['done'])
+
+                r_acc = subprocess.run([
+                    sys.executable, str(CLI), '--file', str(file), 'accept', hum_id,
+                    '--archive', '--message', '批准上线', '--json',
+                ], capture_output=True, text=True, env=env)
+                self.assertEqual(r_acc.returncode, 0, r_acc.stderr)
+                acc_data = json.loads(r_acc.stdout)
+                self.assertTrue(acc_data['archived'])
+                self.assertTrue(acc_data['item']['done'])
+                update_bodies = [b for p, b in rpc_calls if p.endswith('/UpdateConversation')]
+                self.assertEqual(update_bodies[-1], {'conversationId': spawned_id, 'annotations': {'archived': True}})
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == '__main__':

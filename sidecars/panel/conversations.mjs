@@ -34,6 +34,18 @@ const STATUS_LABELS_ZH = {
   done: '已完成',
 };
 
+const TIER_LABELS_ZH = {
+  auto: '⚡自主',
+  verify: '🛡验真',
+  human: '👤拍板',
+};
+
+const TIER_LABELS_EN = {
+  auto: 'Auto',
+  verify: 'Verify-gated',
+  human: 'Human sign-off',
+};
+
 const SAFE_BOARD_ERRORS = new Set([
   'Invalid board request',
   'Plugin disabled',
@@ -43,6 +55,10 @@ const SAFE_BOARD_ERRORS = new Set([
   'Todo changed',
   'Todo list is full',
   'Invalid conversation ID',
+  'Invalid todo tier',
+  'Invalid max retries',
+  'Verification command is required for verify-tier task',
+  'No autonomous tasks ready to dispatch',
   'Target conversation or new title is required',
   'Specify only one of target conversation or new title',
   'New conversation title is required',
@@ -104,33 +120,41 @@ export function buildDispatchBrief({ item, instruction = '', coordinator = null,
   const coordId = normalizeConvId(coordinator?.conversationId);
   const coordLabel = cleanText(coordinator?.title || '', 80) || (coordId ? coordId.slice(0, 8) : '');
   const overdueDays = (!item.done && item.dueDate && item.dueDate < today) ? (diffCalendarDays(item.dueDate, today) || 0) : 0;
+  const verifyCmd = cleanText(item.verifyCmd || '', 500);
+  const maxRetries = Number.isInteger(item.maxRetries) && item.maxRetries >= 1 ? item.maxRetries : 3;
   if (language === 'en') {
+    const tierTag = item.tier && TIER_LABELS_EN[item.tier] ? ` | Tier: ${TIER_LABELS_EN[item.tier]}` : '';
     const lines = [
       `[Blackboard Dispatch][${item.id}] ${item.title}`,
-      `Priority: ${item.priority || 'normal'}${item.group ? ` | Group: ${item.group}` : ''}`,
+      `Priority: ${item.priority || 'normal'}${item.group ? ` | Group: ${item.group}` : ''}${tierTag}`,
     ];
     if (item.dueDate) lines.push(`Due: ${item.dueDate}${overdueDays > 0 ? ` (OVERDUE by ${overdueDays}d)` : ''}`);
     if (item.note) lines.push(`Context: ${item.note}`);
+    if (verifyCmd) lines.push(`Verification gate: ${verifyCmd} (auto-executed on --status done; circuit-breaks to blocked after ${maxRetries} failures)`);
     if (extra) lines.push(`Coordinator instruction: ${extra}`);
     if (coordId) lines.push(`Coordinator conversation: ${coordLabel} (${coordId})`);
     lines.push('');
     lines.push('When finished (or if blocked/ready for review), update the shared blackboard and ping the coordinator:');
     lines.push(`python3 ${DEFAULT_CLI_PATH} report ${item.id} --status done --message "<brief outcome>" --notify-coordinator`);
-    lines.push('Use --status blocked or --status review when needed.');
+    if (item.tier === 'human') lines.push('Note: This task requires human sign-off and will enter review upon completion.');
+    else lines.push('Use --status blocked or --status review when needed.');
     return lines.join('\n');
   }
+  const tierTag = item.tier && TIER_LABELS_ZH[item.tier] ? ` | 分级：${TIER_LABELS_ZH[item.tier]}` : '';
   const lines = [
     `[黑板派发][${item.id}] ${item.title}`,
-    `优先级：${item.priority || 'normal'}${item.group ? ` | 分组：${item.group}` : ''}`,
+    `优先级：${item.priority || 'normal'}${item.group ? ` | 分组：${item.group}` : ''}${tierTag}`,
   ];
   if (item.dueDate) lines.push(`计划日期：${item.dueDate}${overdueDays > 0 ? `（⚠️ 已延期 ${overdueDays} 天）` : ''}`);
   if (item.note) lines.push(`任务说明：${item.note}`);
+  if (verifyCmd) lines.push(`自动验真门禁：${verifyCmd}（回报 done 时自动执行，连续失败 ${maxRetries} 次自动熔断转 blocked）`);
   if (extra) lines.push(`总控补充指令：${extra}`);
   if (coordId) lines.push(`总控对话：${coordLabel} (${coordId})`);
   lines.push('');
   lines.push('执行完成后请直接运行下方命令回报共享黑板并通知总控：');
   lines.push(`python3 ${DEFAULT_CLI_PATH} report ${item.id} --status done --message "<简短结果>" --notify-coordinator`);
-  lines.push('如遇卡点或待总控验收，可将 --status 改为 blocked 或 review。');
+  if (item.tier === 'human') lines.push('注：本任务为【👤拍板】级，验真通过后将自动进入待验收（review），由总控/人类拍板归档。');
+  else lines.push('如遇卡点或待总控验收，可将 --status 改为 blocked 或 review。');
   return lines.join('\n');
 }
 
@@ -304,6 +328,17 @@ export class ConversationBroker {
     }
   }
 
+  async archiveConversation(conversationId) {
+    const id = normalizeConvId(conversationId);
+    if (!id) throw new Error('Invalid conversation ID');
+    await this._callRpc('UpdateConversation', {
+      conversationId: id,
+      annotations: { archived: true },
+    });
+    this.invalidateCache();
+    return { ok: true, conversationId: id };
+  }
+
   async createConversation({ title, prompt, model = 'flash', projectId = '', tags = ['pulse-board'] }) {
     const cleanTitle = cleanText(title, 80);
     if (!cleanTitle) throw new Error('New conversation title is required');
@@ -337,12 +372,20 @@ export class ConversationBroker {
     if (!id) throw new Error('Invalid conversation ID');
     const text = typeof message === 'string' ? message.trim().slice(0, 8000) : '';
     if (!text) throw new Error('Message is required');
+    let resolvedProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+    if (!resolvedProjectId || resolvedProjectId === 'outside-of-project') {
+      resolvedProjectId = '';
+      const meta = await this.getConversation(id);
+      if (meta?.projectId && meta.projectId !== 'outside-of-project') {
+        resolvedProjectId = meta.projectId;
+      }
+    }
     const args = ['send-message'];
     const cleanTitle = cleanText(title, 80);
     if (cleanTitle) args.push(`--title=${cleanTitle}`);
     args.push('--', id, text);
     if (this._customExec) {
-      await this._customExec(args, { projectId });
+      await this._customExec(args, { projectId: resolvedProjectId });
       this.invalidateCache();
       return { ok: true, conversationId: id };
     }
@@ -357,7 +400,11 @@ export class ConversationBroker {
       ANTIGRAVITY_LS_ADDRESS: `${hostFormatted}:${ep.port}`,
       ANTIGRAVITY_CSRF_TOKEN: ep.csrf,
     };
-    if (projectId && projectId !== 'outside-of-project') childEnv.ANTIGRAVITY_PROJECT_ID = projectId;
+    if (resolvedProjectId && resolvedProjectId !== 'outside-of-project') {
+      childEnv.ANTIGRAVITY_PROJECT_ID = resolvedProjectId;
+    } else {
+      delete childEnv.ANTIGRAVITY_PROJECT_ID;
+    }
     try {
       await execFileAsync(file, execArgs, {
         encoding: 'utf8',
@@ -398,11 +445,32 @@ export class ConversationBroker {
     if (newTitle) {
       const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : 'flash';
       if (!SAFE_MODEL_RE.test(model)) throw new Error('Invalid model name');
+      let resolvedProjectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
+      if (!resolvedProjectId || resolvedProjectId === 'outside-of-project') {
+        resolvedProjectId = '';
+        const inheritFrom = normalizeConvId(snap.coordinator?.conversationId) || normalizeConvId(input.fromConversationId);
+        if (inheritFrom) {
+          const parentMeta = await this.getConversation(inheritFrom);
+          if (parentMeta?.projectId && parentMeta.projectId !== 'outside-of-project') {
+            resolvedProjectId = parentMeta.projectId;
+          }
+          // Re-verify task did not mutate while awaiting parent projectId lookup.
+          const hasExpectations = Object.hasOwn(input, 'expectedAssignee') || Object.hasOwn(input, 'expectedUpdatedAt') || Object.hasOwn(input, 'expectedStatus');
+          if (hasExpectations) {
+            const latest = await todoStore.get();
+            const live = latest.items.find(entry => entry.id === todoId);
+            if (!live || live.updatedAt !== item.updatedAt || live.status !== item.status ||
+                live.assigneeConversationId !== item.assigneeConversationId || live.dispatchCount !== item.dispatchCount) {
+              throw new Error('Todo changed');
+            }
+          }
+        }
+      }
       const created = await this.createConversation({
         title: newTitle,
         prompt: brief,
         model,
-        projectId: typeof input.projectId === 'string' ? input.projectId : '',
+        projectId: resolvedProjectId,
       });
       targetId = created.id;
       targetTitle = created.title || newTitle;
@@ -443,6 +511,7 @@ export class ConversationBroker {
       conversationTitle: targetTitle,
       todos,
       conversations: convRes.conversations,
+      conversationsAvailable: convRes.available,
     };
   }
 
@@ -491,5 +560,97 @@ export class ConversationBroker {
       title: '[共享黑板摘要]',
     });
     return { ok: true, conversationId: coordId };
+  }
+
+  async acceptTodo({ todoStore, input }) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid board request');
+    const todoId = typeof input.todoId === 'string' ? input.todoId.trim() : (typeof input.id === 'string' ? input.id.trim() : '');
+    if (!todoId) throw new Error('Todo ID is required');
+    const before = await todoStore.get();
+    const item = before.items.find(entry => entry.id === todoId);
+    if (!item) throw new Error('Todo item not found');
+    const coordId = normalizeConvId(before.coordinator?.conversationId);
+    const assigneeId = normalizeConvId(item.assigneeConversationId);
+
+    const todos = await todoStore.apply({
+      action: 'accept',
+      id: todoId,
+      message: input.message,
+      conversationId: input.conversationId,
+      author: input.author,
+    });
+
+    let archived = false;
+    if (input.archive !== false && assigneeId && assigneeId !== coordId) {
+      try {
+        await this.archiveConversation(assigneeId);
+        archived = true;
+      } catch {
+        archived = false;
+      }
+    }
+    const convRes = await this.listConversations({ force: true });
+    return {
+      ok: true,
+      todoId,
+      archived,
+      todos,
+      conversations: convRes.conversations,
+      conversationsAvailable: convRes.available,
+    };
+  }
+
+  async dispatchAutonomousBatch({ todoStore, input = {} }) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid board request');
+    const snap = await todoStore.get();
+    const idFilter = Array.isArray(input.ids)
+      ? new Set(input.ids.filter(v => typeof v === 'string').map(v => v.trim()).filter(Boolean))
+      : null;
+    const candidates = snap.items.filter(item => {
+      if (item.done || (item.status || 'todo') !== 'todo' || item.assigneeConversationId) return false;
+      if (idFilter && !idFilter.has(item.id)) return false;
+      return item.tier === 'auto' || (item.tier === 'verify' && Boolean(item.verifyCmd));
+    });
+    if (!candidates.length) throw new Error('No autonomous tasks ready to dispatch');
+
+    const limit = Math.max(1, Math.min(5, Number(input.limit) || 3));
+    const batch = candidates.slice(0, limit);
+    const model = typeof input.model === 'string' && SAFE_MODEL_RE.test(input.model.trim()) ? input.model.trim() : 'flash';
+    const language = input.language === 'en' ? 'en' : 'zh-CN';
+    const prefix = language === 'en' ? '[Auto]' : '【子对话】';
+    const dispatched = [];
+
+    for (const candidate of batch) {
+      try {
+        const res = await this.dispatchTodo({
+          todoStore,
+          input: {
+            todoId: candidate.id,
+            newTitle: `${prefix} ${candidate.title}`.slice(0, 80),
+            model,
+            language,
+            fromConversationId: input.fromConversationId || snap.coordinator?.conversationId || null,
+          },
+        });
+        dispatched.push({ todoId: candidate.id, conversationId: res.conversationId, conversationTitle: res.conversationTitle });
+      } catch (err) {
+        if (!dispatched.length) throw err;
+        break;
+      }
+    }
+
+    const [todos, convRes] = await Promise.all([
+      todoStore.get(),
+      this.listConversations({ force: true }),
+    ]);
+    return {
+      ok: true,
+      dispatchedCount: dispatched.length,
+      remainingReadyCount: Math.max(0, candidates.length - dispatched.length),
+      dispatched,
+      todos,
+      conversations: convRes.conversations,
+      conversationsAvailable: convRes.available,
+    };
   }
 }

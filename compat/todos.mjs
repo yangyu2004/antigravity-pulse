@@ -7,12 +7,18 @@ import { platformPaths } from './platform.mjs';
 const SCHEMA_VERSION = 1;
 const MAX_ITEMS = 300;
 export const MAX_ACTIVE_ITEMS = 200;
+export const MAX_TRASH_ITEMS = 100;
 const MAX_TITLE_LEN = 140;
 const MAX_GROUP_LEN = 24;
 const MAX_NOTE_LEN = 240;
 const MAX_ASSIGNEE_TITLE_LEN = 80;
 const MAX_REPORT_MSG_LEN = 300;
 const MAX_AUTHOR_LEN = 48;
+const MAX_VERIFY_CMD_LEN = 500;
+const MAX_VERIFY_SUMMARY_LEN = 240;
+const DEFAULT_MAX_RETRIES = 3;
+const MIN_MAX_RETRIES = 1;
+const MAX_MAX_RETRIES = 10;
 const MAX_REPORTS_PER_ITEM = 15;
 const MAX_EVENTS = 80;
 const MAX_SYNC_BATCH = 50;
@@ -20,6 +26,7 @@ const LOCK_TIMEOUT_MS = 5000;
 const STALE_LOCK_MS = 15000;
 const REAP_STALE_MS = 10000;
 const WIN_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const SENSITIVE_TEXT_RE = /(?<![A-Za-z0-9_])((?:Bearer|Basic)\s+[^\s'",;]+|sk-(?:cpa-|vm-|proj-|ant-|or-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,}|x-antigravity-csrf-token['"]?\s*[:=]\s*(?:'[^']+'|"[^"]+"|[^\s'",;}\]]+)|(?:api[_-]?key|token|secret|password|passwd|authorization|cookie)['"]?\s*[=:]\s*(?:'[^']+'|"[^"]+"|(?:(?:Bearer|Basic|Token)\s+)?[^\s'";&,}\]]+))/gi;
 const SAFE_ERROR_MESSAGES = new Set([
   'Invalid todo request',
   'Unsupported todo action',
@@ -27,9 +34,13 @@ const SAFE_ERROR_MESSAGES = new Set([
   'Todo list is full',
   'Todo ID is required',
   'Todo item not found',
+  'Trash item not found',
   'Invalid todo priority update',
   'Invalid priority',
   'Invalid todo status',
+  'Invalid todo tier',
+  'Invalid max retries',
+  'Verification command is required for verify-tier task',
   'Invalid due date',
   'Invalid conversation ID',
   'Report message is required',
@@ -52,7 +63,8 @@ const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const VALID_PRIORITIES = new Set(['high', 'normal', 'low']);
 const VALID_SOURCES = new Set(['manual', 'ai']);
 export const VALID_TODO_STATUSES = new Set(['todo', 'in_progress', 'review', 'blocked', 'done']);
-const VALID_EVENT_TYPES = new Set(['dispatch', 'report', 'assign', 'status', 'coordinator', 'note']);
+export const VALID_TODO_TIERS = new Set(['auto', 'verify', 'human']);
+const VALID_EVENT_TYPES = new Set(['dispatch', 'report', 'assign', 'status', 'coordinator', 'note', 'verify', 'accept', 'delete', 'restore', 'purge']);
 const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 
 export const VALID_TODO_ACTIONS = new Set([
@@ -61,6 +73,9 @@ export const VALID_TODO_ACTIONS = new Set([
   'toggle',
   'update',
   'delete',
+  'restore',
+  'purge',
+  'emptyTrash',
   'clearCompleted',
   'setPriority',
   'setStatus',
@@ -68,7 +83,9 @@ export const VALID_TODO_ACTIONS = new Set([
   'rescheduleOverdue',
   'assign',
   'recordDispatch',
+  'recordVerify',
   'report',
+  'accept',
   'setCoordinator',
   'sync',
 ]);
@@ -103,6 +120,42 @@ function normalizeSource(raw, fallback = 'manual') {
 
 function normalizeStatus(raw, fallback = 'todo') {
   return typeof raw === 'string' && VALID_TODO_STATUSES.has(raw) ? raw : fallback;
+}
+
+export function normalizeTier(raw, { strict = false } = {}) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed || trimmed === 'none' || trimmed === 'clear') return null;
+    if (VALID_TODO_TIERS.has(trimmed)) return trimmed;
+  }
+  if (strict) throw new Error('Invalid todo tier');
+  return null;
+}
+
+function normalizeMaxRetries(raw, { fallback = DEFAULT_MAX_RETRIES, strict = false } = {}) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+  if (Number.isInteger(n) && n >= MIN_MAX_RETRIES && n <= MAX_MAX_RETRIES) return n;
+  if (strict) throw new Error('Invalid max retries');
+  return fallback;
+}
+
+export function redactSensitiveText(raw, maxLen = MAX_VERIFY_SUMMARY_LEN) {
+  if (typeof raw !== 'string') return '';
+  return cleanText(raw.replace(SENSITIVE_TEXT_RE, '[REDACTED]'), maxLen);
+}
+
+function sanitizeLastVerify(raw, fallbackIso) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const ok = Boolean(raw.ok);
+  const exitCode = Number.isSafeInteger(raw.exitCode) ? raw.exitCode : (ok ? 0 : 1);
+  return {
+    ok,
+    exitCode,
+    summary: redactSensitiveText(typeof raw.summary === 'string' ? raw.summary : '', MAX_VERIFY_SUMMARY_LEN),
+    at: normalizeIso(raw.at, fallbackIso),
+  };
 }
 
 function normalizeConversationId(raw) {
@@ -232,6 +285,11 @@ function sanitizeStoredItem(raw, nowIso, nowMs = Date.now()) {
   const dueDate = parsedDue === undefined ? null : parsedDue;
   const dispatchedAt = normalizeIso(raw.dispatchedAt, null);
   const dispatchCount = Number.isSafeInteger(raw.dispatchCount) && raw.dispatchCount >= 0 ? raw.dispatchCount : 0;
+  const tier = normalizeTier(raw.tier);
+  const verifyCmd = cleanText(raw.verifyCmd, MAX_VERIFY_CMD_LEN);
+  const maxRetries = normalizeMaxRetries(raw.maxRetries);
+  const retryCount = Number.isSafeInteger(raw.retryCount) && raw.retryCount >= 0 ? Math.min(100, raw.retryCount) : 0;
+  const lastVerify = sanitizeLastVerify(raw.lastVerify, updatedAt);
   const reports = [];
   if (Array.isArray(raw.reports)) {
     for (const entry of raw.reports) {
@@ -246,6 +304,11 @@ function sanitizeStoredItem(raw, nowIso, nowMs = Date.now()) {
     done,
     status,
     priority: normalizePriority(raw.priority),
+    tier,
+    verifyCmd,
+    maxRetries,
+    retryCount,
+    lastVerify,
     group: cleanText(raw.group, MAX_GROUP_LEN),
     note: cleanText(raw.note, MAX_NOTE_LEN),
     dueDate,
@@ -260,6 +323,24 @@ function sanitizeStoredItem(raw, nowIso, nowMs = Date.now()) {
     updatedAt,
     completedAt,
   };
+}
+
+function sanitizeTrashItem(raw, nowIso, nowMs = Date.now()) {
+  const base = sanitizeStoredItem(raw, nowIso, nowMs);
+  if (!base) return null;
+  return {
+    ...base,
+    deletedAt: normalizeIso(raw?.deletedAt, nowIso),
+  };
+}
+
+function sortTrashItems(trash) {
+  return [...trash].sort((a, b) => {
+    const ta = Date.parse(a.deletedAt || a.updatedAt) || 0;
+    const tb = Date.parse(b.deletedAt || b.updatedAt) || 0;
+    if (tb !== ta) return tb - ta;
+    return String(a.id).localeCompare(String(b.id));
+  });
 }
 
 function sortItems(items) {
@@ -311,6 +392,7 @@ function ensureCapacityForNewItem(doc, isNewActive = true) {
 function buildView(doc, nowMs = Date.now()) {
   const today = localDateString(nowMs);
   const items = sortItems(doc.items || []);
+  const trash = sortTrashItems(doc.trash || []).slice(0, MAX_TRASH_ITEMS);
   let activeCount = 0;
   let doneCount = 0;
   let aiCount = 0;
@@ -319,6 +401,7 @@ function buildView(doc, nowMs = Date.now()) {
   let todayActiveCount = 0;
   let todayDoneCount = 0;
   let unscheduledCount = 0;
+  let autoReadyCount = 0;
   const statusCounts = { todo: 0, in_progress: 0, review: 0, blocked: 0, done: 0 };
   const activeGroupCounts = new Map();
   const doneGroupCounts = new Map();
@@ -332,6 +415,9 @@ function buildView(doc, nowMs = Date.now()) {
     } else {
       activeCount++;
       if (item.assigneeConversationId) assignedCount++;
+      else if (st === 'todo' && (item.tier === 'auto' || (item.tier === 'verify' && Boolean(item.verifyCmd)))) {
+        autoReadyCount++;
+      }
       if (!item.dueDate) unscheduledCount++;
       else if (item.dueDate < today) overdueCount++;
       else if (item.dueDate === today) todayActiveCount++;
@@ -353,6 +439,8 @@ function buildView(doc, nowMs = Date.now()) {
     today,
     coordinator: sanitizeCoordinator(doc.coordinator),
     items,
+    trash,
+    trashCount: trash.length,
     events: Array.isArray(doc.events) ? doc.events.slice(0, MAX_EVENTS) : [],
     activeCount,
     doneCount,
@@ -362,6 +450,7 @@ function buildView(doc, nowMs = Date.now()) {
     todayActiveCount,
     todayDoneCount,
     unscheduledCount,
+    autoReadyCount,
     statusCounts,
     groups,
     doneGroups,
@@ -392,6 +481,7 @@ export class TodoStore {
       updatedAt: null,
       coordinator: { conversationId: null, title: '', updatedAt: null },
       items: [],
+      trash: [],
       events: [],
     };
   }
@@ -425,6 +515,18 @@ export class TodoStore {
       items.push(clean);
       if (items.length >= MAX_ITEMS) break;
     }
+    const trash = [];
+    if (Array.isArray(parsed.trash)) {
+      const seenTrashIds = new Set();
+      for (const entry of parsed.trash) {
+        const clean = sanitizeTrashItem(entry, nowIso, nowMs);
+        if (!clean) continue;
+        if (seenTrashIds.has(clean.id)) clean.id = randomUUID().slice(0, 8);
+        seenTrashIds.add(clean.id);
+        trash.push(clean);
+        if (trash.length >= MAX_TRASH_ITEMS) break;
+      }
+    }
     const events = [];
     if (Array.isArray(parsed.events)) {
       for (const ev of parsed.events) {
@@ -439,6 +541,7 @@ export class TodoStore {
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
       coordinator: sanitizeCoordinator(parsed.coordinator),
       items,
+      trash: sortTrashItems(trash),
       events,
     };
   }
@@ -619,6 +722,7 @@ export class TodoStore {
         doc.revision = Math.max(nowMs, (doc.revision || 0) + 1);
         doc.updatedAt = nowIso;
         doc.items = sortItems(doc.items);
+        doc.trash = sortTrashItems(Array.isArray(doc.trash) ? doc.trash : []).slice(0, MAX_TRASH_ITEMS);
         await this._writeAtomic(doc);
       }
       const view = buildView(doc, nowMs);
@@ -663,6 +767,9 @@ export class TodoStore {
       const title = cleanText(input.title, MAX_TITLE_LEN);
       if (!title) throw new Error('Todo title is required');
       const priority = normalizePriority(input.priority);
+      const tier = Object.hasOwn(input, 'tier') ? normalizeTier(input.tier, { strict: true }) : null;
+      const verifyCmd = cleanText(input.verifyCmd, MAX_VERIFY_CMD_LEN);
+      const maxRetries = Object.hasOwn(input, 'maxRetries') ? normalizeMaxRetries(input.maxRetries, { strict: true }) : DEFAULT_MAX_RETRIES;
       const group = cleanText(input.group, MAX_GROUP_LEN);
       const note = cleanText(input.note, MAX_NOTE_LEN);
       const hasDueDate = Object.hasOwn(input, 'dueDate');
@@ -678,6 +785,9 @@ export class TodoStore {
         ? (VALID_TODO_STATUSES.has(input.status) ? input.status : (() => { throw new Error('Invalid todo status'); })())
         : 'todo';
       const done = status === 'done';
+      if (done && tier === 'verify' && !verifyCmd) {
+        throw new Error('Verification command is required for verify-tier task');
+      }
       return this._mutate((doc, nowIso, nowMs) => {
         ensureCapacityForNewItem(doc, !done);
         const dueDate = hasDueDate ? normalizeDueDate(input.dueDate, nowMs) : null;
@@ -689,6 +799,11 @@ export class TodoStore {
           done,
           status,
           priority,
+          tier,
+          verifyCmd,
+          maxRetries,
+          retryCount: 0,
+          lastVerify: null,
           group,
           note,
           dueDate,
@@ -727,6 +842,9 @@ export class TodoStore {
         if (!item) throw new Error('Todo item not found');
         const nextDone = typeof input.done === 'boolean' ? input.done : !item.done;
         if (item.done === nextDone) return false;
+        if (nextDone && item.tier === 'verify' && !item.verifyCmd) {
+          throw new Error('Verification command is required for verify-tier task');
+        }
         item.done = nextDone;
         item.status = nextDone ? 'done' : (item.dispatchedAt ? 'in_progress' : 'todo');
         item.updatedAt = nowIso;
@@ -750,6 +868,9 @@ export class TodoStore {
         if (!item) throw new Error('Todo item not found');
         const nextDone = nextStatus === 'done';
         if (item.status === nextStatus && item.done === nextDone && !message) return false;
+        if (nextDone && item.tier === 'verify' && !item.verifyCmd) {
+          throw new Error('Verification command is required for verify-tier task');
+        }
         item.status = nextStatus;
         item.done = nextDone;
         item.completedAt = nextDone ? (item.completedAt || nowIso) : null;
@@ -802,6 +923,9 @@ export class TodoStore {
           changed = true;
         }
         if (nextStatus && item.status !== nextStatus) {
+          if (nextStatus === 'done' && item.tier === 'verify' && !item.verifyCmd) {
+            throw new Error('Verification command is required for verify-tier task');
+          }
           item.status = nextStatus;
           item.done = nextStatus === 'done';
           item.completedAt = item.done ? (item.completedAt || nowIso) : null;
@@ -845,6 +969,7 @@ export class TodoStore {
           item.status = 'in_progress';
           item.done = false;
           item.completedAt = null;
+          item.retryCount = 0;
         }
         item.dispatchedAt = nowIso;
         item.dispatchCount = (Number.isSafeInteger(item.dispatchCount) ? item.dispatchCount : 0) + 1;
@@ -858,6 +983,78 @@ export class TodoStore {
           toTitle: assigneeTitle,
           status: item.status,
           message: message || `Dispatched to ${assigneeTitle || assigneeId.slice(0, 8)}`,
+        });
+        return true;
+      });
+    }
+
+    if (action === 'recordVerify') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const fromConv = normalizeConversationId(input.conversationId);
+      return this._mutate((doc, nowIso) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        const verifyPayload = input.lastVerify && typeof input.lastVerify === 'object' ? input.lastVerify : input;
+        const cleanVerify = sanitizeLastVerify({ ...verifyPayload, at: nowIso }, nowIso);
+        if (!cleanVerify) throw new Error('Invalid todo request');
+        item.lastVerify = cleanVerify;
+        if (cleanVerify.ok) {
+          item.retryCount = 0;
+        } else if (Number.isSafeInteger(input.retryCount) && input.retryCount >= 0) {
+          item.retryCount = Math.min(100, input.retryCount);
+        }
+        item.updatedAt = nowIso;
+        pushEvent(doc, nowIso, {
+          type: 'verify',
+          todoId: item.id,
+          todoTitle: item.title,
+          fromConversationId: fromConv,
+          toConversationId: item.assigneeConversationId,
+          toTitle: item.assigneeTitle,
+          status: item.status,
+          message: `${cleanVerify.ok ? 'Verify PASS' : `Verify FAIL (exit ${cleanVerify.exitCode})`}${cleanVerify.summary ? `: ${cleanVerify.summary}` : ''}`,
+        });
+        return true;
+      });
+    }
+
+    if (action === 'accept') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const message = cleanText(input.message, MAX_REPORT_MSG_LEN);
+      const fromConv = normalizeConversationId(input.conversationId);
+      const author = cleanText(input.author, MAX_AUTHOR_LEN);
+      return this._mutate((doc, nowIso) => {
+        const item = doc.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Todo item not found');
+        if (item.done && item.status === 'done' && !message) return false;
+        item.status = 'done';
+        item.done = true;
+        item.completedAt = item.completedAt || nowIso;
+        item.retryCount = 0;
+        item.updatedAt = nowIso;
+        if (message) {
+          if (!Array.isArray(item.reports)) item.reports = [];
+          item.reports.unshift({
+            id: randomUUID().slice(0, 8),
+            at: nowIso,
+            status: 'done',
+            conversationId: fromConv,
+            author,
+            message,
+          });
+          if (item.reports.length > MAX_REPORTS_PER_ITEM) item.reports.length = MAX_REPORTS_PER_ITEM;
+        }
+        pushEvent(doc, nowIso, {
+          type: 'accept',
+          todoId: item.id,
+          todoTitle: item.title,
+          fromConversationId: fromConv || doc.coordinator?.conversationId || null,
+          toConversationId: item.assigneeConversationId,
+          toTitle: item.assigneeTitle,
+          status: 'done',
+          message: message || 'Accepted and completed',
         });
         return true;
       });
@@ -877,6 +1074,9 @@ export class TodoStore {
         const item = doc.items.find(entry => entry.id === id);
         if (!item) throw new Error('Todo item not found');
         if (nextStatus) {
+          if (nextStatus === 'done' && item.tier === 'verify' && !item.verifyCmd) {
+            throw new Error('Verification command is required for verify-tier task');
+          }
           item.status = nextStatus;
           item.done = nextStatus === 'done';
           item.completedAt = item.done ? (item.completedAt || nowIso) : null;
@@ -997,6 +1197,23 @@ export class TodoStore {
           }
           if (item.priority !== input.priority) { item.priority = input.priority; changed = true; }
         }
+        if (Object.hasOwn(input, 'tier')) {
+          const nextTier = normalizeTier(input.tier, { strict: true });
+          if (item.tier !== nextTier) { item.tier = nextTier; changed = true; }
+        }
+        if (Object.hasOwn(input, 'verifyCmd')) {
+          const nextCmd = cleanText(input.verifyCmd, MAX_VERIFY_CMD_LEN);
+          if ((item.verifyCmd || '') !== nextCmd) {
+            item.verifyCmd = nextCmd;
+            item.retryCount = 0;
+            item.lastVerify = null;
+            changed = true;
+          }
+        }
+        if (Object.hasOwn(input, 'maxRetries')) {
+          const nextMax = normalizeMaxRetries(input.maxRetries, { strict: true });
+          if (item.maxRetries !== nextMax) { item.maxRetries = nextMax; changed = true; }
+        }
         if (Object.hasOwn(input, 'status')) {
           if (typeof input.status !== 'string' || !VALID_TODO_STATUSES.has(input.status)) {
             throw new Error('Invalid todo status');
@@ -1031,6 +1248,9 @@ export class TodoStore {
           const nextTitle = cleanText(input.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN);
           if (item.assigneeTitle !== nextTitle) { item.assigneeTitle = nextTitle; changed = true; }
         }
+        if ((item.done || item.status === 'done') && item.tier === 'verify' && !item.verifyCmd) {
+          throw new Error('Verification command is required for verify-tier task');
+        }
         if (changed) item.updatedAt = nowIso;
         return changed;
       });
@@ -1039,10 +1259,95 @@ export class TodoStore {
     if (action === 'delete') {
       const id = typeof input.id === 'string' ? input.id.trim() : '';
       if (!id) throw new Error('Todo ID is required');
-      return this._mutate(doc => {
+      const hard = input.hard === true;
+      const fromConv = normalizeConversationId(input.conversationId);
+      return this._mutate((doc, nowIso) => {
         const idx = doc.items.findIndex(entry => entry.id === id);
         if (idx < 0) return false;
-        doc.items.splice(idx, 1);
+        const [removed] = doc.items.splice(idx, 1);
+        if (!hard) {
+          if (!Array.isArray(doc.trash)) doc.trash = [];
+          doc.trash = doc.trash.filter(entry => entry.id !== removed.id);
+          doc.trash.unshift({ ...removed, deletedAt: nowIso });
+          if (doc.trash.length > MAX_TRASH_ITEMS) doc.trash.length = MAX_TRASH_ITEMS;
+        }
+        pushEvent(doc, nowIso, {
+          type: hard ? 'purge' : 'delete',
+          todoId: removed.id,
+          todoTitle: removed.title,
+          fromConversationId: fromConv,
+          toConversationId: removed.assigneeConversationId,
+          toTitle: removed.assigneeTitle,
+          status: removed.status,
+          message: hard ? 'Permanently deleted' : 'Moved to trash',
+        });
+        return true;
+      });
+    }
+
+    if (action === 'restore') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const fromConv = normalizeConversationId(input.conversationId);
+      return this._mutate((doc, nowIso) => {
+        if (!Array.isArray(doc.trash)) doc.trash = [];
+        const idx = doc.trash.findIndex(entry => entry.id === id);
+        if (idx < 0) throw new Error('Trash item not found');
+        const trashed = doc.trash[idx];
+        ensureCapacityForNewItem(doc, !trashed.done);
+        doc.trash.splice(idx, 1);
+        const { deletedAt: _ignored, ...restored } = trashed;
+        if (doc.items.some(entry => entry.id === restored.id)) {
+          restored.id = randomUUID().slice(0, 8);
+        }
+        restored.updatedAt = nowIso;
+        doc.items.unshift(restored);
+        pushEvent(doc, nowIso, {
+          type: 'restore',
+          todoId: restored.id,
+          todoTitle: restored.title,
+          fromConversationId: fromConv,
+          toConversationId: restored.assigneeConversationId,
+          toTitle: restored.assigneeTitle,
+          status: restored.status,
+          message: 'Restored from trash',
+        });
+        return true;
+      });
+    }
+
+    if (action === 'purge') {
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) throw new Error('Todo ID is required');
+      const fromConv = normalizeConversationId(input.conversationId);
+      return this._mutate((doc, nowIso) => {
+        if (!Array.isArray(doc.trash)) doc.trash = [];
+        const idx = doc.trash.findIndex(entry => entry.id === id);
+        if (idx < 0) return false;
+        const [purged] = doc.trash.splice(idx, 1);
+        pushEvent(doc, nowIso, {
+          type: 'purge',
+          todoId: purged.id,
+          todoTitle: purged.title,
+          fromConversationId: fromConv,
+          status: purged.status,
+          message: 'Permanently deleted from trash',
+        });
+        return true;
+      });
+    }
+
+    if (action === 'emptyTrash') {
+      const fromConv = normalizeConversationId(input.conversationId);
+      return this._mutate((doc, nowIso) => {
+        if (!Array.isArray(doc.trash) || doc.trash.length === 0) return false;
+        const count = doc.trash.length;
+        doc.trash = [];
+        pushEvent(doc, nowIso, {
+          type: 'purge',
+          fromConversationId: fromConv,
+          message: `Emptied trash (${count} item(s))`,
+        });
         return true;
       });
     }
@@ -1100,6 +1405,23 @@ export class TodoStore {
             if (Object.hasOwn(raw, 'priority') && VALID_PRIORITIES.has(raw.priority) && existing.priority !== raw.priority) {
               existing.priority = raw.priority; itemChanged = true;
             }
+            if (Object.hasOwn(raw, 'tier')) {
+              const t = normalizeTier(raw.tier);
+              if (existing.tier !== t) { existing.tier = t; itemChanged = true; }
+            }
+            if (Object.hasOwn(raw, 'verifyCmd')) {
+              const vc = cleanText(raw.verifyCmd, MAX_VERIFY_CMD_LEN);
+              if ((existing.verifyCmd || '') !== vc) {
+                existing.verifyCmd = vc;
+                existing.retryCount = 0;
+                existing.lastVerify = null;
+                itemChanged = true;
+              }
+            }
+            if (Object.hasOwn(raw, 'maxRetries')) {
+              const mr = normalizeMaxRetries(raw.maxRetries);
+              if (existing.maxRetries !== mr) { existing.maxRetries = mr; itemChanged = true; }
+            }
             if (Object.hasOwn(raw, 'group')) {
               const g = cleanText(raw.group, MAX_GROUP_LEN);
               if (g && existing.group !== g) { existing.group = g; itemChanged = true; }
@@ -1121,11 +1443,17 @@ export class TodoStore {
               }
             }
             if (rawStatus && existing.status !== rawStatus) {
+              if (rawStatus === 'done' && existing.tier === 'verify' && !existing.verifyCmd) {
+                throw new Error('Verification command is required for verify-tier task');
+              }
               existing.status = rawStatus;
               existing.done = rawStatus === 'done';
               existing.completedAt = existing.done ? (existing.completedAt || nowIso) : null;
               itemChanged = true;
             } else if (wantDone && !existing.done) {
+              if (existing.tier === 'verify' && !existing.verifyCmd) {
+                throw new Error('Verification command is required for verify-tier task');
+              }
               existing.done = true;
               existing.status = 'done';
               existing.completedAt = nowIso;
@@ -1138,6 +1466,11 @@ export class TodoStore {
           } else {
             ensureCapacityForNewItem(doc, !wantDone);
             const status = wantDone ? 'done' : (rawStatus || 'todo');
+            const newTier = normalizeTier(raw.tier);
+            const newVerifyCmd = cleanText(raw.verifyCmd, MAX_VERIFY_CMD_LEN);
+            if (wantDone && newTier === 'verify' && !newVerifyCmd) {
+              throw new Error('Verification command is required for verify-tier task');
+            }
             const assigneeConversationId = normalizeConversationId(raw.assigneeConversationId);
             const assigneeTitle = assigneeConversationId ? cleanText(raw.assigneeTitle, MAX_ASSIGNEE_TITLE_LEN) : '';
             const parsedDue = Object.hasOwn(raw, 'dueDate') ? normalizeDueDate(raw.dueDate, nowMs) : null;
@@ -1148,6 +1481,11 @@ export class TodoStore {
               done: wantDone,
               status,
               priority: normalizePriority(raw.priority),
+              tier: newTier,
+              verifyCmd: newVerifyCmd,
+              maxRetries: normalizeMaxRetries(raw.maxRetries),
+              retryCount: 0,
+              lastVerify: null,
               group: cleanText(raw.group, MAX_GROUP_LEN),
               note: cleanText(raw.note, MAX_NOTE_LEN),
               dueDate,

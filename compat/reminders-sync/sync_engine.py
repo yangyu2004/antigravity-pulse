@@ -419,7 +419,7 @@ def _run_todo_cli(todo_cli: Path, todos_file: Path, sub_args: list[str], timeout
 
 
 def pulse_cli_done(todo_cli: Path, todos_file: Path, pulse_id: str) -> dict[str, Any]:
-    _, parsed = _run_todo_cli(todo_cli, todos_file, ["done", "--json", "--", pulse_id])
+    _, parsed = _run_todo_cli(todo_cli, todos_file, ["done", "--by-human", "--json", "--", pulse_id])
     item = (parsed or {}).get("item") if isinstance(parsed, dict) else None
     return item if isinstance(item, dict) else {}
 

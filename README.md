@@ -1,14 +1,14 @@
 # Antigravity Pulse (Shared Blackboard, Multi-Chat Dispatch, Quota Monitor & Localization)
 
-适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.43.0`）的**右侧原生共享任务黑板（总控跨对话派发 + macOS 苹果提醒事项 iCloud 双向同步）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件。
+适用于 **Google Antigravity**（macOS / Windows / Linux，已实机适配 `2.43.1`）的**右侧原生共享任务黑板（自治分级派发 · 自动验真门禁与 3 次失败熔断 · 逻辑删除回收站与一键撤销 · macOS 苹果提醒事项 iCloud 双向同步）**、全局待办清单、性能与配额状态栏、原生界面汉化与中文对话自动命名插件。
 
 ## 核心特性
 
 1. **右侧原生「共享任务黑板」（周视图排期 · 延期加重警示 · 总控跨对话派发 · 零调试端口依赖）**
    - 直接挂载为 Antigravity 官方原生右侧 Tab（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），**不依赖 `--remote-debugging-port`**，客户端自动更新重启后依然常驻可用。
    - **按日 / 周视图排期与延期警示**：顶部 7 天周日历条（周一～周日）直观展示每日任务数、清零绿勾与往日延期红点，提供「按天 / 本周 / 未排期 / 全部」四视图切换与当日进度条；过期未完成任务自动置顶深红预警区（`⚠ 延期 N 天`），支持单条与批量一键改期到今天。
-   - **总控跨对话派发**：指定任意对话为「总控对话」，在黑板上或总控对话中通过 CLI（`compat/todo-cli.py`）查看全部本地对话及实时运行态，将待办一键派发给**已有具体对话**（`agentapi send-message`）或**新建专项对话**（`CreateConversation`）。
-   - **状态流转、进度回报与一键跳转**：支持五态管理（待分配 / 进行中 / 待验收 / 阻塞 / 已完成）、执行对话回报进展并反向唤醒总控（`report --notify-coordinator`）、黑板动态时间线，以及点击任意任务或动态一键跳转到目标对话。
+   - **总控跨对话派发与三级自治门禁**：指定任意对话为「总控对话」，按 `auto`（⚡自主）/ `verify`（🛡验真）/ `human`（👤拍板）分级并配置 `verifyCmd` 验真命令；新建专项对话自动继承总控 `projectId`；汇报完工前自动跑机械验真，连续 3 次失败自动熔断转 `blocked` 并告警总控。
+   - **状态流转、一键验收归档与逻辑删除回收站**：支持五态管理（待分配 / 进行中 / 待验收 / 阻塞 / 已完成）、`✓ 验收归档` 一键完成并归档执行子对话、删除默认移入 `trash` 回收站（提供 6 秒悬浮 `↩ 撤销` 与 `restore` 无损恢复），以及点击任意任务一键跳转到目标对话。
    - 顶部常驻精简 `TPS / 缓存 / 上下文 / 5h / 周` 指标条，随时切换完整「指标详情」视图；若通过 `Antigravity (Pulse)` 启动，底栏浮条与全界面汉化同步共存并共享同一份黑板数据。
 2. **Token 吞吐率、缓存命中率与配额监控**
    - 在输入框模型选择栏旁实时显示**生成速率（`tok/s`）**、**缓存命中率**、**上下文窗口占用**，以及 **5 小时 / 周配额详情**与本机 Token 用量热力图，支持**简/繁中文与英文一键切换**。
@@ -58,6 +58,7 @@ python3 manage.py status                         # 查看插件与内联注入�
 python3 manage.py todo list                      # 查看未完成待办事项
 python3 manage.py todo add "整理发布说明" --group 发布 --priority high
 python3 manage.py todo done <id>                 # 标记待办完成
+python3 manage.py todo remove <id>               # 逻辑删除待办（移入回收站，可用 restore <id> 无损恢复）
 python3 manage.py todo clear-done --keep-days 7  # 清理 7 天前的历史已完成待办（省略参数则全清）
 python3 manage.py reminders enable               # (macOS) 一键授权并启用苹果「提醒事项」双向同步
 python3 manage.py reminders status               # 查看苹果「提醒事项」同步状态

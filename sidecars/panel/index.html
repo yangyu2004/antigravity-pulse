@@ -94,6 +94,12 @@
         </div>
         <div class="board-compose-meta">
           <input type="date" class="board-meta-date" id="board-due-input" data-i18n-aria="dueDateLabel" aria-label="计划日期">
+          <select class="board-meta-tier" id="board-tier-input" aria-label="Autonomy tier">
+            <option value="" data-i18n="boardTierNone">常规</option>
+            <option value="auto" data-i18n="boardTierAuto">⚡自主</option>
+            <option value="verify" data-i18n="boardTierVerify">🛡验真</option>
+            <option value="human" data-i18n="boardTierHuman">👤拍板</option>
+          </select>
           <input type="text" class="board-meta-input" id="board-group-input" maxlength="24" list="board-group-list" data-i18n-placeholder="todoGroupPlaceholder" placeholder="分组（可选）">
           <datalist id="board-group-list"></datalist>
           <select class="board-meta-select" id="board-assignee-input" aria-label="Assign conversation"></select>
@@ -105,7 +111,11 @@
           <button type="button" class="board-sub-btn" id="board-sub-tasks" data-board-sub="tasks" aria-pressed="true">任务看板 (0)</button>
           <button type="button" class="board-sub-btn" id="board-sub-feed" data-board-sub="feed" aria-pressed="false">黑板动态 (0)</button>
         </div>
-        <button type="button" class="pill-btn subtle" id="board-clear-done-btn" data-i18n="todoClearDone" hidden>清理已完成</button>
+        <div class="board-toolbar-actions">
+          <button type="button" class="pill-btn accent" id="board-dispatch-auto-btn" hidden></button>
+          <button type="button" class="pill-btn subtle" id="board-clear-done-btn" data-i18n="todoClearDone" hidden>清理已完成</button>
+          <button type="button" class="pill-btn danger" id="board-empty-trash-btn" data-i18n="boardEmptyTrash" hidden>清空回收站</button>
+        </div>
       </div>
 
       <div class="board-search-wrap" id="board-search-wrap">
@@ -120,6 +130,7 @@
         <button type="button" class="filter-chip" data-status-filter="review" id="bf-review" aria-pressed="false">待验收</button>
         <button type="button" class="filter-chip" data-status-filter="blocked" id="bf-blocked" aria-pressed="false">阻塞</button>
         <button type="button" class="filter-chip" data-status-filter="done" id="bf-done" aria-pressed="false">已完成</button>
+        <button type="button" class="filter-chip" data-status-filter="trash" id="bf-trash" aria-pressed="false" hidden>回收站</button>
       </div>
 
       <div class="board-groups" id="board-group-bar" hidden></div>

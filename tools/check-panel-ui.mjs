@@ -19,9 +19,9 @@ const dailyCoordId='33333333-3333-3333-3333-333333333333';
 let prefs={language:'en',revision:1},metricsCalls=0,failMetrics=false,rate=38.7;
 const transcriptSample={version:1,status:'ready',complete:true,userTokens:100,assistantTokens:200,toolTokens:50,systemTokens:10,totalTokens:360,matchedSteps:4,compactionMarkers:1,imageSteps:0};
 const fixtureToday='2026-12-03';
-let boardRev=1,boardItems=[],boardEvents=[],boardCoordinator={conversationId:null,title:'',updatedAt:null},dispatchCalls=[];
+let boardRev=1,boardItems=[],boardTrash=[],boardEvents=[],boardCoordinator={conversationId:null,title:'',updatedAt:null},dispatchCalls=[];
 const makeBoardTodos=()=>({
- schema:1,revision:boardRev,updatedAt:new Date().toISOString(),today:fixtureToday,coordinator:boardCoordinator,items:boardItems,events:boardEvents,
+ schema:1,revision:boardRev,updatedAt:new Date().toISOString(),today:fixtureToday,coordinator:boardCoordinator,items:boardItems,trash:boardTrash,trashCount:boardTrash.length,events:boardEvents,
  activeCount:boardItems.filter(i=>!i.done).length,doneCount:boardItems.filter(i=>i.done).length,aiCount:0,assignedCount:boardItems.filter(i=>!i.done&&i.assigneeConversationId).length,
  overdueCount:boardItems.filter(i=>!i.done&&i.dueDate&&i.dueDate<fixtureToday).length,
  todayActiveCount:boardItems.filter(i=>!i.done&&i.dueDate===fixtureToday).length,
@@ -40,7 +40,7 @@ const sampleConversations=[
 const sample=()=>({connection:'live',serverTime:new Date().toISOString(),quotaUpdatedAt:new Date().toISOString(),preferences:prefs,todos:makeBoardTodos(),groups:[{id:'gemini',name:'Gemini',windows:{'5h':{available:true,remaining:.8,resetAt:new Date(Date.now()+3600000).toISOString()},weekly:{available:true,remaining:.75,resetAt:new Date(Date.now()+86400000).toISOString()}}}],speed:{transcriptStats:transcriptSample,...trajectoryMetrics({trajectory:{cascadeId:id,steps:[{type:'USER_INPUT'}],generatorMetadata:Array.from({length:23},(_,i)=>({chatModel:{modelDisplayName:'Gemini 3.8 Flash',streamingDuration:(100/rate)+'s',timeToFirstToken:'1.2s',usage:{messageId:'fixture-'+i,inputTokens:100,cacheReadTokens:300,outputTokens:100,responseOutputTokens:100,cacheWriteTokens:0,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:20000,maxContextTokens:100000}}}}))}})}});
 const server=createServer(async(req,res)=>{
  const url=new URL(req.url,'http://localhost'),path=url.pathname;requests.push(path);
- if(['/api/metrics','/api/preferences','/api/board','/api/todos','/api/board/dispatch','/api/board/report','/api/board/digest'].includes(path)){
+ if(['/api/metrics','/api/preferences','/api/board','/api/todos','/api/board/dispatch','/api/board/dispatch-auto','/api/board/report','/api/board/accept','/api/board/digest'].includes(path)){
   res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','Content-Type');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
   if(req.method==='OPTIONS'){res.end();return;}
   res.setHeader('Content-Type','application/json');
@@ -59,11 +59,16 @@ const server=createServer(async(req,res)=>{
   if(path==='/api/todos'){
    boardRev++;
    if(body.action==='setCoordinator'){boardCoordinator={conversationId:body.conversationId,title:body.title||'',updatedAt:new Date().toISOString()};boardEvents.unshift({id:'ev'+boardRev,type:'coordinator',toConversationId:body.conversationId,toTitle:body.title||'',message:'Set coordinator',at:new Date().toISOString()});}
-   else if(body.action==='add'){boardItems.unshift({id:'t'+boardRev,title:body.title,done:false,status:'todo',priority:body.priority||'normal',group:body.group||'',note:'',dueDate:body.dueDate||null,source:'manual',assigneeConversationId:body.assigneeConversationId||null,assigneeTitle:body.assigneeTitle||'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:null});}
+   else if(body.action==='add'){boardItems.unshift({id:'t'+boardRev,title:body.title,done:false,status:'todo',priority:body.priority||'normal',tier:body.tier||null,verifyCmd:body.verifyCmd||'',maxRetries:3,retryCount:0,lastVerify:null,group:body.group||'',note:'',dueDate:body.dueDate||null,source:'manual',assigneeConversationId:body.assigneeConversationId||null,assigneeTitle:body.assigneeTitle||'',dispatchedAt:null,dispatchCount:0,reports:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),completedAt:null});}
+   else if(body.action==='update'){const it=boardItems.find(x=>x.id===body.id);if(it){if(body.title)it.title=body.title;if(Object.hasOwn(body,'tier'))it.tier=body.tier;if(Object.hasOwn(body,'verifyCmd'))it.verifyCmd=body.verifyCmd||'';if(Object.hasOwn(body,'dueDate'))it.dueDate=body.dueDate;}}
    else if(body.action==='setDueDate'){const it=boardItems.find(x=>x.id===body.id);if(it)it.dueDate=body.dueDate||null;}
    else if(body.action==='rescheduleOverdue'){const ids=Array.isArray(body.ids)?new Set(body.ids):null;for(const it of boardItems){if(!it.done&&it.dueDate&&it.dueDate<fixtureToday&&(!ids||ids.has(it.id)))it.dueDate=body.targetDate||fixtureToday;}}
    else if(body.action==='assign'){const it=boardItems.find(x=>x.id===body.id);if(it){it.assigneeConversationId=body.assigneeConversationId||null;it.assigneeTitle=body.assigneeTitle||'';}}
    else if(body.action==='setStatus'){const it=boardItems.find(x=>x.id===body.id);if(it){it.status=body.status;it.done=body.status==='done';}}
+   else if(body.action==='delete'){const idx=boardItems.findIndex(x=>x.id===body.id);if(idx>=0){const [rm]=boardItems.splice(idx,1);boardTrash.unshift({...rm,deletedAt:new Date().toISOString()});}}
+   else if(body.action==='restore'){const idx=boardTrash.findIndex(x=>x.id===body.id);if(idx>=0){const [rs]=boardTrash.splice(idx,1);delete rs.deletedAt;boardItems.unshift(rs);}}
+   else if(body.action==='purge'){boardTrash=boardTrash.filter(x=>x.id!==body.id);}
+   else if(body.action==='emptyTrash'){boardTrash=[];}
    res.end(JSON.stringify(makeBoardTodos()));return;
   }
   if(path==='/api/board/dispatch'){
@@ -71,6 +76,15 @@ const server=createServer(async(req,res)=>{
    const it=boardItems.find(x=>x.id===body.todoId);
    if(it){it.assigneeConversationId=body.targetConversationId||workerId;it.assigneeTitle='Ops Worker Chat';it.status='in_progress';it.dispatchCount=(it.dispatchCount||0)+1;it.dispatchedAt=new Date().toISOString();boardEvents.unshift({id:'ev'+boardRev,type:'dispatch',todoId:it.id,todoTitle:it.title,toConversationId:it.assigneeConversationId,toTitle:it.assigneeTitle,status:'in_progress',message:body.instruction||'Dispatched',at:new Date().toISOString()});}
    res.end(JSON.stringify({ok:true,todoId:body.todoId,conversationId:workerId,conversationTitle:'Ops Worker Chat',todos:makeBoardTodos(),conversations:sampleConversations}));return;
+  }
+  if(path==='/api/board/dispatch-auto'){
+   boardRev++;let cnt=0;
+   for(const it of boardItems){if(!it.done&&(it.status||'todo')==='todo'&&!it.assigneeConversationId&&it.tier==='auto'){it.assigneeConversationId=workerId;it.assigneeTitle='Ops Worker Chat';it.status='in_progress';it.dispatchCount=1;it.dispatchedAt=new Date().toISOString();cnt++;}}
+   res.end(JSON.stringify({ok:true,dispatchedCount:cnt,todos:makeBoardTodos(),conversations:sampleConversations}));return;
+  }
+  if(path==='/api/board/accept'){
+   boardRev++;const it=boardItems.find(x=>x.id===body.todoId);if(it){it.status='done';it.done=true;it.completedAt=new Date().toISOString();boardEvents.unshift({id:'ev'+boardRev,type:'accept',todoId:it.id,todoTitle:it.title,status:'done',message:'Accepted',at:new Date().toISOString()});}
+   res.end(JSON.stringify({ok:true,todoId:body.todoId,archived:true,todos:makeBoardTodos(),conversations:sampleConversations}));return;
   }
   if(path==='/api/board/report'||path==='/api/board/digest'){res.end(JSON.stringify({ok:true,notified:true,todos:makeBoardTodos()}));return;}
  }
@@ -92,10 +106,10 @@ const server=createServer(async(req,res)=>{
 await new Promise(r=>server.listen(preview?17913:0,'127.0.0.1',r));const base=`http://127.0.0.1:${server.address().port}`;
 if(preview){console.log('Side panel preview: '+base);await new Promise(()=>{});}
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE?pathToFileURL(process.env.PLAYWRIGHT_MODULE).href:'playwright');
-const browser=await chromium.launch(process.platform==='win32'&&!process.env.CI?{channel:'msedge',headless:true}:{headless:true});
+const browser=await chromium.launch(process.env.PLAYWRIGHT_CHANNEL?{channel:process.env.PLAYWRIGHT_CHANNEL,headless:true}:(process.platform==='win32'&&!process.env.CI?{channel:'msedge',headless:true}:{headless:true}));
 try{
  for(const mode of ['deferred','early-classic','opaque-iframe']){
-  prefs={language:'en',revision:1};rate=38.7;boardRev=1;boardItems=[];boardEvents=[];boardCoordinator={conversationId:null,title:'',updatedAt:null};dispatchCalls=[];
+  prefs={language:'en',revision:1};rate=38.7;boardRev=1;boardItems=[];boardTrash=[];boardEvents=[];boardCoordinator={conversationId:null,title:'',updatedAt:null};dispatchCalls=[];
   const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
   await page.goto(base+(mode==='opaque-iframe'?'/frame':mode==='early-classic'?'/?sync':''));
   const view=mode==='opaque-iframe'?page.frameLocator('iframe'):page;
@@ -210,6 +224,35 @@ try{
   }
   await view.locator('#board-sub-feed').click();
   await view.locator('.feed-item').first().waitFor();
+
+  // Exercise v0.14.0 Autonomy Tier, 1-click Auto Dispatch, and Review Accept-Archive flow
+  await view.locator('#board-sub-tasks').click();
+  await view.locator('#board-title-input').fill('Auto verify lint');
+  await view.locator('#board-tier-input').selectOption('auto');
+  await view.locator('#board-assignee-input').selectOption('');
+  await view.locator('#board-add-btn').click();
+  await view.locator('#board-dispatch-auto-btn').waitFor();
+  await view.locator('#board-dispatch-auto-btn').click();
+  await view.locator('#board-dispatch-auto-btn').waitFor({state:'hidden'});
+  const autoItem=boardItems.find(x=>x.title==='Auto verify lint');
+  assert.equal(autoItem.status,'in_progress');
+  autoItem.status='review';boardRev++;
+  await view.locator('#refresh-button').click();
+  await view.locator(`.board-card[data-todo-id="${autoItem.id}"] [data-card-action="accept"]`).click();
+  assert.equal(autoItem.done,true);
+
+  // Exercise v0.14.1 Logical Delete, 1-click Undo Toast, and Trash View Restore
+  const activeCardId=boardItems.find(x=>!x.done&&x.dueDate===fixtureToday).id;
+  await view.locator(`.board-card[data-todo-id="${activeCardId}"] [data-card-action="delete"]`).click();
+  assert.equal(boardTrash.length,1);
+  await view.locator('#board-banner .banner-undo-btn').click();
+  await view.locator(`.board-card[data-todo-id="${activeCardId}"]`).waitFor();
+  assert.equal(boardTrash.length,0);
+  await view.locator(`.board-card[data-todo-id="${activeCardId}"] [data-card-action="delete"]`).click();
+  await view.locator('#bf-trash').click();
+  await view.locator(`.board-card.is-trashed[data-todo-id="${activeCardId}"] [data-card-action="restore"]`).click();
+  await view.locator(`.board-card[data-todo-id="${activeCardId}"]`).waitFor();
+  assert.equal(boardTrash.length,0);
 
   // Switch to Detailed Metrics view and verify all existing metric cards & language switches
   await view.locator('#view-metrics-btn').click();

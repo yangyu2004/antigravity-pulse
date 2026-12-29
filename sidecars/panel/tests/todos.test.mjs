@@ -516,3 +516,94 @@ test('reopening never evicts archived items or exceeds the active limit', async 
   }
   assert.equal((await store.get()).revision, reopened.revision);
 });
+
+test('TodoStore enforces autonomy tiers, verifyCmd completion gate, redacted recordVerify, autoReadyCount, and accept', async t => {
+  const file = join(await makeTempDir(t), 'todos.json');
+  const store = new TodoStore({ file });
+
+  await assert.rejects(() => store.apply({ action: 'add', title: '非法分级', tier: 'super-auto' }), /Invalid todo tier/);
+  await assert.rejects(() => store.apply({ action: 'add', title: '非法重试', maxRetries: 99 }), /Invalid max retries/);
+  await assert.rejects(() => store.apply({ action: 'add', title: '无门禁直接完成', tier: 'verify', status: 'done' }), /Verification command is required/);
+
+  let view = await store.apply({ action: 'add', title: '自主巡检', tier: 'auto', priority: 'high' });
+  const autoId = view.items[0].id;
+  view = await store.apply({ action: 'add', title: '需验真任务', tier: 'verify' });
+  const verifyNoCmdId = view.items.find(i => i.title === '需验真任务').id;
+  view = await store.apply({ action: 'add', title: '带门禁验真任务', tier: 'verify', verifyCmd: 'pytest -q', maxRetries: 3 });
+  const verifyArmedId = view.items.find(i => i.title === '带门禁验真任务').id;
+  view = await store.apply({ action: 'add', title: '人工拍板发布', tier: 'human' });
+  const humanId = view.items.find(i => i.title === '人工拍板发布').id;
+
+  // autoReadyCount counts unassigned 'todo' items with tier === 'auto' or (tier === 'verify' && verifyCmd)
+  assert.equal(view.autoReadyCount, 2);
+  assert.equal(autoId.length, 8);
+  assert.equal(humanId.length, 8);
+
+  // Verify-tier without verifyCmd cannot be toggled, setStatus, reported, assigned, or synced to done
+  await assert.rejects(() => store.apply({ action: 'toggle', id: verifyNoCmdId }), /Verification command is required/);
+  await assert.rejects(() => store.apply({ action: 'setStatus', id: verifyNoCmdId, status: 'done' }), /Verification command is required/);
+  await assert.rejects(() => store.apply({ action: 'report', id: verifyNoCmdId, status: 'done', message: 'bypass' }), /Verification command is required/);
+  await assert.rejects(() => store.apply({ action: 'assign', id: verifyNoCmdId, assigneeConversationId: '11111111-1111-1111-1111-111111111111', status: 'done' }), /Verification command is required/);
+  await assert.rejects(() => store.apply({ action: 'sync', items: [{ title: '需验真任务', done: true }] }), /Verification command is required/);
+
+  // recordVerify scrubs CJK-adjacent secrets, JSON quoted tokens, and .env quoted secrets
+  const fakeKey = ['sk', 'proj', 'SecretTokenValue1234567890'].join('-');
+  const fakeJsonKey = 'tok' + 'en';
+  const fakeJsonVal = ['superSecret', 'JsonVal123'].join('');
+  const fakeEnvKey = ['API', 'KEY'].join('_');
+  const fakeEnvVal = ['quotedEnv', 'Val999'].join('');
+  view = await store.apply({
+    action: 'recordVerify',
+    id: verifyArmedId,
+    ok: false,
+    exitCode: 1,
+    retryCount: 2,
+    summary: `连接失败：密钥${fakeKey} JSON {"${fakeJsonKey}": "${fakeJsonVal}"} ${fakeEnvKey}="${fakeEnvVal}"`,
+  });
+  let armed = view.items.find(i => i.id === verifyArmedId);
+  assert.equal(armed.lastVerify.ok, false);
+  assert.equal(armed.retryCount, 2);
+  assert.doesNotMatch(armed.lastVerify.summary, /SecretTokenValue/);
+  assert.doesNotMatch(armed.lastVerify.summary, /superSecret/);
+  assert.doesNotMatch(armed.lastVerify.summary, /quotedEnv/);
+  assert.match(armed.lastVerify.summary, /\[REDACTED\]/);
+
+  // Editing verifyCmd resets retryCount and lastVerify
+  view = await store.apply({ action: 'update', id: verifyArmedId, verifyCmd: 'pytest tests/ -q' });
+  armed = view.items.find(i => i.id === verifyArmedId);
+  assert.equal(armed.retryCount, 0);
+  assert.equal(armed.lastVerify, null);
+
+  // accept marks review item done and resets retryCount
+  await store.apply({ action: 'setStatus', id: humanId, status: 'review', message: '待总控确认' });
+  view = await store.apply({ action: 'accept', id: humanId, message: '确认发布' });
+  const accepted = view.items.find(i => i.id === humanId);
+  assert.equal(accepted.done, true);
+  assert.equal(accepted.status, 'done');
+  assert.equal(view.events[0].type, 'accept');
+
+  // Logical delete -> trash -> restore preserves all reports & metadata; purge & emptyTrash clean up permanently
+  await store.apply({ action: 'report', id: autoId, status: 'blocked', message: '保留7条历史汇报测试' });
+  view = await store.apply({ action: 'delete', id: autoId });
+  assert.equal(view.items.some(i => i.id === autoId), false);
+  assert.equal(view.trashCount, 1);
+  assert.equal(view.trash[0].id, autoId);
+  assert.equal(view.trash[0].reports[0].message, '保留7条历史汇报测试');
+  assert.ok(view.trash[0].deletedAt);
+
+  view = await store.apply({ action: 'restore', id: autoId });
+  assert.equal(view.trashCount, 0);
+  const restored = view.items.find(i => i.id === autoId);
+  assert.ok(restored);
+  assert.equal(restored.deletedAt, undefined);
+  assert.equal(restored.status, 'blocked');
+  assert.equal(restored.reports[0].message, '保留7条历史汇报测试');
+
+  await store.apply({ action: 'delete', id: autoId });
+  await store.apply({ action: 'delete', id: verifyNoCmdId });
+  assert.equal((await store.get()).trashCount, 2);
+  view = await store.apply({ action: 'purge', id: autoId });
+  assert.equal(view.trashCount, 1);
+  view = await store.apply({ action: 'emptyTrash' });
+  assert.equal(view.trashCount, 0);
+});

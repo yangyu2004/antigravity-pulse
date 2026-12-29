@@ -81,7 +81,7 @@ test('ConversationBroker dispatches to existing or new conversations, reports ba
   assert.equal(createCall.body.title, '专项：1号机外链巡检');
   assert.equal(createCall.body.model, 'pro');
 
-  // Worker report back notifies coordinator
+  // Worker report back notifies coordinator AND auto-resolves coordinator projectId ('p1')
   const rep = await broker.reportTodo({
     todoStore: store,
     input: { todoId, status: 'done', message: '两次预检全部通过', conversationId: workerId, author: '运维群对话', notifyCoordinator: true },
@@ -90,6 +90,7 @@ test('ConversationBroker dispatches to existing or new conversations, reports ba
   assert.equal(rep.notified, true);
   assert.equal(sentMessages.length, 2);
   assert.ok(sentMessages[1].args.includes(coordId));
+  assert.equal(sentMessages[1].opts.projectId, 'p2');
   assert.match(sentMessages[1].args.at(-1), /两次预检全部通过/);
 
   // Digest to coordinator
@@ -211,4 +212,70 @@ for (const spawn of [false, true]) test((spawn ? 'new' : 'existing') + ' convers
   assert.equal(result.todos.events[0].toConversationId, target);
   assert.equal(result.todos.events[0].status, 'done');
   assert.equal(live.dispatchCount, 1);
+});
+
+test('ConversationBroker inherits coordinator projectId on spawn, batch-dispatches autonomous tasks, and archives worker on acceptTodo', async t => {
+  const store = new TodoStore({ file: join(await makeTempDir(t), 'todos.json') });
+  const coordId = '11111111-1111-1111-1111-111111111111';
+  let spawnSeq = 0;
+  const createdCalls = [];
+  const updateCalls = [];
+
+  const broker = new ConversationBroker({
+    rpc: async (method, body) => {
+      if (method === 'GetConversation') {
+        if (body.conversationId === coordId) {
+          return { id: coordId, annotations: { title: '20261228【总控】' }, state: { runState: 'RUN_STATE_IDLE' }, metadata: { projectId: 'proj-zongguan-01' } };
+        }
+        return { id: body.conversationId, annotations: { title: 'Worker' }, state: { runState: 'RUN_STATE_IDLE' }, metadata: { projectId: 'proj-zongguan-01' } };
+      }
+      if (method === 'CreateConversation') {
+        createdCalls.push(body);
+        spawnSeq++;
+        const id = `${String(spawnSeq).repeat(8)}-aaaa-aaaa-aaaa-aaaaaaaaaaaa`;
+        return { conversation: { id, annotations: { title: body.title }, state: { runState: 'RUN_STATE_RUNNING' }, metadata: { projectId: body.projectId || '' } } };
+      }
+      if (method === 'UpdateConversation') {
+        updateCalls.push(body);
+        return { id: body.conversationId, annotations: body.annotations };
+      }
+      if (method === 'ListConversations') return { conversations: [] };
+      return {};
+    },
+    execAgentApi: async () => {},
+  });
+
+  await store.apply({ action: 'setCoordinator', conversationId: coordId, title: '20261228【总控】' });
+  await store.apply({ action: 'add', title: '自主任务A', tier: 'auto' });
+  await store.apply({ action: 'add', title: '验真任务B', tier: 'verify', verifyCmd: 'npm test' });
+  await store.apply({ action: 'add', title: '无门禁验真不自动派', tier: 'verify' });
+  await store.apply({ action: 'add', title: '人工拍板不自动派', tier: 'human' });
+  await store.apply({ action: 'add', title: '常规任务不自动派' });
+
+  const batchOut = await broker.dispatchAutonomousBatch({ todoStore: store, input: { language: 'zh-CN' } });
+  assert.equal(batchOut.dispatchedCount, 2);
+  assert.equal(createdCalls.length, 2);
+  // Both spawned workers MUST inherit coordinator's projectId so --notify-coordinator never hits PermissionDenied!
+  assert.equal(createdCalls[0].projectId, 'proj-zongguan-01');
+  assert.equal(createdCalls[1].projectId, 'proj-zongguan-01');
+  assert.ok(createdCalls.some(c => c.prompt[0].text.includes('自动验真门禁：npm test')));
+
+  // Accept & archive worker conversation (must call UpdateConversation with annotations.archived = true)
+  const dispatchedTodoId = batchOut.dispatched[0].todoId;
+  const workerConvId = batchOut.dispatched[0].conversationId;
+  const accepted = await broker.acceptTodo({
+    todoStore: store,
+    input: { todoId: dispatchedTodoId, archive: true, message: '验收归档' },
+  });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.archived, true);
+  assert.equal(updateCalls.length, 1);
+  assert.deepEqual(updateCalls[0], { conversationId: workerConvId, annotations: { archived: true } });
+
+  // Safety: never archive coordinator conversation if coordinator was self-assigned
+  const selfAdd = await store.apply({ action: 'add', title: '总控自办', assigneeConversationId: coordId });
+  const selfId = selfAdd.items.find(i => i.title === '总控自办').id;
+  const selfAccept = await broker.acceptTodo({ todoStore: store, input: { todoId: selfId, archive: true } });
+  assert.equal(selfAccept.archived, false);
+  assert.equal(updateCalls.length, 1);
 });

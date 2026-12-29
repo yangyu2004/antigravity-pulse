@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.14.1 — 2026-12-28
+
+- **删除升级为逻辑删除（`trash` 回收站 + 6 秒悬浮一键撤销 + `restore` 无损恢复）**：
+  - `compat/todos.mjs` 与 `compat/todo-cli.py` 在保持 `schema: 1` 向下兼容的前提下新增顶层 `trash` 回收站（默认保留最近 100 条被删任务及其完整汇报记录、分级、备注与计划日期，自动与 `items` 隔离，不污染活跃上限与苹果「提醒事项」列表）：
+    - 面板点击 `×` 或执行 `todo-cli.py remove <id>` 默认均为**逻辑删除**（移入 `trash`）；
+    - 右侧面板删除后底部弹出 6 秒可点击的 **`已移入回收站 · ↩ 撤销`** 胶囊；筛选栏动态出现 **`回收站 (N)`** 标签页（跨所有日期与未排期统一展示被删项，支持单条 `↩ 恢复`、`彻底删除` 与一键 `清空回收站`）；
+    - CLI 新增 `todo-cli.py restore <id>`（支持唯一前缀无损恢复）与 `todo-cli.py trash [--purge <id>|--empty]`。
+
+## 0.14.0 — 2026-12-28
+
+- **共享任务黑板升级为「自主执行 · 自动验真门禁 · 3 次失败熔断 · 验收归档」闭环引擎**：
+  - **三级自治分流与机械验真门禁（`compat/todos.mjs` & `compat/todo-cli.py`，保持 `schema: 1` 100% 向下兼容）**：
+    - 新增任务级可选字段 `tier`（`auto` ⚡自主 / `verify` 🛡验真 / `human` 👤拍板）、`verifyCmd`（确定性 Shell 验真命令）、`maxRetries`（默认 `3` 次）、`retryCount` 与脱敏 `lastVerify` 记录。
+    - `todo-cli.py` 新增 `verify <id>` 独立验真子命令；升级 `report <id> --status done` 在落盘前自动在剥离宿主敏感环境变量的独立进程组中执行 `verifyCmd`：验真通过（`exit 0`）才放行完成（`human` 级自动卡在 `review` 待人工拍板）；验真失败（`exit != 0`）拒绝口头报完工并以退出码 `2` 返回脱敏报错驱动执行对话自修复，连续失败达 `maxRetries`（默认 3 次）自动触发熔断转为 `blocked` 并告警总控对话。
+  - **修复跨项目派发 `PermissionDenied` + 一键批量派发自主项 + 一键验收归档子对话（`sidecars/panel/conversations.mjs` & `main.mjs`）**：
+    - `dispatch` 新建专项子对话时自动向 `ConversationService/GetConversation` 查询并继承总控（或发起会话）的 `projectId`，彻底打通执行子对话 `--notify-coordinator` 反向唤醒总控的跨会话权限闭环。
+    - 新增 `todo-cli.py accept <id> [--archive]` 与 `/api/board/accept` 接口：一键将 `review` 任务验收完成并通过 `ConversationService/UpdateConversation` 自动归档已完成使命的执行子对话；新增 `/api/board/dispatch-auto` 批量派发待分配自主项。
+  - **原生生命周期守卫（`hooks/lifecycle-hook.js`）与右侧栏面板升级（`index.html` / `app.js` / `styles.css` / `i18n.cjs`）**：
+    - `Stop` 钩子严格遵循宿主 `hooks.json` 协议（`fullyIdle !== false` 且 `!continuationActive`），对领有进行中黑板任务却未执行 `report` 即收尾的子对话自动触发单次闭环提醒；`PreToolUse` 支持在 `settings.json` 的 `guardrails` 中按需开启总控纯路由防越权（`coordinatorPureRouter`）、多行/引号感知的命令拦截规则与临时交接文件无痕收尾检查。
+    - 右侧共享黑板新增自治分级选择与徽章、编辑抽屉 `verifyCmd` 配置、验真状态角标（`✓ 已验真` / `✗ 验真 n/3` / `⚙ 门禁`）、待验收卡片 `✓ 验收归档` 按钮与工具栏 `⚡ 派发自主 (N)` 按钮，同步补齐简/繁/英三语词条。
+
 ## 0.13.0 — 2026-12-23
 
 - **新增 macOS 苹果「提醒事项（Apple Reminders）」iCloud 三路双向同步引擎（`compat/reminders-sync/` & `manage.py reminders`）**：

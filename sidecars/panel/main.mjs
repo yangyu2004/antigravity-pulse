@@ -42,6 +42,7 @@ const compactTodosForMetrics=snap=>{
   if(!snap||typeof snap!=='object'||!Array.isArray(snap.items))return snap;
   return {
     ...snap,
+    trash:[],
     events:[],
     items:snap.items.map(item=>({
       ...item,
@@ -143,7 +144,9 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     }
   };
   app.api('/api/board/dispatch',data=>guardBoardPost(data,()=>broker.dispatchTodo({todoStore,input:data})),'POST');
+  app.api('/api/board/dispatch-auto',data=>guardBoardPost(data,()=>broker.dispatchAutonomousBatch({todoStore,input:data})),'POST');
   app.api('/api/board/report',data=>guardBoardPost(data,()=>broker.reportTodo({todoStore,input:data})),'POST');
+  app.api('/api/board/accept',data=>guardBoardPost(data,()=>broker.acceptTodo({todoStore,input:data})),'POST');
   app.api('/api/board/digest',data=>guardBoardPost(data,()=>broker.sendDigestToCoordinator({todoStore,input:data})),'POST');
   app.run();
   integration.start();
@@ -203,7 +206,7 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       }
       res.writeHead(405);res.end();return;
     }
-    if (url.pathname === '/api/board/dispatch' || url.pathname === '/api/board/report' || url.pathname === '/api/board/digest') {
+    if (url.pathname === '/api/board/dispatch' || url.pathname === '/api/board/dispatch-auto' || url.pathname === '/api/board/report' || url.pathname === '/api/board/accept' || url.pathname === '/api/board/digest') {
       const sameOrigin=req.headers.origin===`http://${host}`;
       if(req.headers.origin&&!sameOrigin){res.writeHead(403);res.end();return;}
       res.setHeader('Cache-Control','no-store');res.setHeader('Content-Type','application/json; charset=utf-8');
@@ -213,7 +216,9 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
           for await(const chunk of req){const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=buf.length;if(size>65536)throw new Error('Board payload too large');chunks.push(buf);}
           const data=JSON.parse(Buffer.concat(chunks).toString('utf8'));
           const out=url.pathname==='/api/board/dispatch'?await broker.dispatchTodo({todoStore,input:data})
+            :url.pathname==='/api/board/dispatch-auto'?await broker.dispatchAutonomousBatch({todoStore,input:data})
             :url.pathname==='/api/board/report'?await broker.reportTodo({todoStore,input:data})
+            :url.pathname==='/api/board/accept'?await broker.acceptTodo({todoStore,input:data})
             :await broker.sendDigestToCoordinator({todoStore,input:data});
           res.end(JSON.stringify(out));
         }catch(err){res.writeHead(400);res.end(JSON.stringify({error:safeBoardErrorMessage(err)}));}

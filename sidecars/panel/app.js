@@ -253,14 +253,14 @@ function hideBannerAnimated(){
     boardBannerMotion=anim;
     anim.onfinish=()=>{
       if(boardBannerEpoch!==ticket)return;
-      boardBannerMotion=null;el.hidden=true;el.textContent='';el.classList.remove('error');
+      boardBannerMotion=null;el.hidden=true;el.replaceChildren();el.classList.remove('error','interactive');
     };
     return;
   }
-  el.hidden=true;el.textContent='';el.classList.remove('error');
+  el.hidden=true;el.replaceChildren();el.classList.remove('error','interactive');
 }
 
-function showBanner(msg, isError = false, autoClearMs = 3200){
+function showBanner(msg, isError = false, autoClearMs = 3200, action = null){
   const el=$('board-banner');
   if(!el)return;
   clearTimeout(boardBannerTimer);boardBannerTimer=null;
@@ -268,8 +268,23 @@ function showBanner(msg, isError = false, autoClearMs = 3200){
   ++boardBannerEpoch;
   boardBannerMotion?.cancel();boardBannerMotion=null;
   const wasHidden=el.hidden;
-  el.textContent=msg;
+  el.replaceChildren();
+  const textSpan=document.createElement('span');
+  textSpan.textContent=msg;
+  el.append(textSpan);
+  if(action&&typeof action.onClick==='function'&&action.label){
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='banner-undo-btn';
+    btn.textContent=action.label;
+    btn.addEventListener('click',()=>{
+      hideBannerAnimated();
+      void action.onClick();
+    },{once:true});
+    el.append(btn);
+  }
   el.classList.toggle('error',Boolean(isError));
+  el.classList.toggle('interactive',Boolean(action));
   el.hidden=false;
   if(!reducedMotionMedia.matches&&typeof el.animate==='function'){
     boardBannerMotion=el.animate(
@@ -294,6 +309,13 @@ function statusLabel(st){
 
 function priorityLabel(p){
   return p==='high'?t('todoPriorityHigh'):(p==='low'?t('todoPriorityLow'):t('todoPriorityNormal'));
+}
+
+function tierLabel(tier){
+  if(tier==='auto')return t('boardTierAuto');
+  if(tier==='verify')return t('boardTierVerify');
+  if(tier==='human')return t('boardTierHuman');
+  return '';
 }
 
 function relTime(iso){
@@ -387,6 +409,12 @@ function localize(){
   for(const e of document.querySelectorAll('[data-i18n-aria][title]')){const value=t(e.dataset.i18nAria);if(e.title!==value)e.title=value;}
   for(const e of document.querySelectorAll('[data-i18n-placeholder]')){const value=t(e.dataset.i18nPlaceholder);if(e.placeholder!==value)e.placeholder=value;}
   languagePicker?.update();$('language-toggle').dataset.saveFailed=String(preferences.error);if(preferences.error)$('language-toggle').title+=' · '+t('languageSaveFailed');
+  const bannerEl=$('board-banner');
+  if(bannerEl&&!bannerEl.hidden&&!bannerEl.classList.contains('error')){
+    clearTimeout(boardBannerTimer);boardBannerTimer=null;
+    boardBannerMotion?.cancel();boardBannerMotion=null;
+    bannerEl.hidden=true;bannerEl.replaceChildren();bannerEl.classList.remove('interactive');
+  }
   syncDraftPriorityButton(false);
   lastBoardSig='';lastWeekSig='';lastFeedSig='';lastHostTabTitle=undefined;
   if($('board-assignee-input'))$('board-assignee-input').dataset.sig='';
@@ -706,7 +734,7 @@ function syncComposeDueInput(today){
 function renderWeekStrip(items,today,activeGroup){
   const strip=$('week-strip');
   if(!strip)return;
-  const visible=boardSub==='tasks';
+  const visible=boardSub==='tasks'&&statusFilter!=='trash';
   strip.hidden=!visible;
   if(!visible)return;
 
@@ -801,6 +829,18 @@ function renderCardHtml(item,ctx){
   }
   if(item.priority==='high')badges.push(`<span class="meta-tag prio-high">${escHtml(t('todoPriorityHigh'))}</span>`);
   else if(item.priority==='low')badges.push(`<span class="meta-tag">${escHtml(t('todoPriorityLow'))}</span>`);
+  if(item.tier==='auto'||item.tier==='verify'||item.tier==='human'){
+    badges.push(`<span class="meta-tag tier-${escHtml(item.tier)}">${escHtml(tierLabel(item.tier))}</span>`);
+  }
+  if(item.lastVerify&&typeof item.lastVerify==='object'){
+    if(item.lastVerify.ok){
+      badges.push(`<span class="meta-tag verify-ok" title="${escHtml(item.lastVerify.summary||'')}">✓ ${escHtml(t('boardVerifyPass'))}</span>`);
+    }else{
+      badges.push(`<span class="meta-tag verify-fail" title="${escHtml(item.lastVerify.summary||'')}">✗ ${escHtml(t('boardVerifyFailCount',{n:item.retryCount||1,max:item.maxRetries||3}))}</span>`);
+    }
+  }else if(item.verifyCmd){
+    badges.push(`<span class="meta-tag verify-armed" title="${escHtml(item.verifyCmd)}">⚙ ${escHtml(t('boardVerifyArmed'))}</span>`);
+  }
   if(item.group)badges.push(`<span class="meta-tag">${escHtml(item.group)}</span>`);
   if(item.source==='ai')badges.push(`<span class="meta-tag ai">${escHtml(t('todoSourceAi'))}</span>`);
   if(item.dispatchCount>0)badges.push(`<span class="dispatch-count">×${item.dispatchCount}${item.dispatchedAt?` · ${escHtml(relTime(item.dispatchedAt))}`:''}</span>`);
@@ -818,6 +858,15 @@ function renderCardHtml(item,ctx){
       <div class="board-drawer-row">
         <input type="text" id="board-edit-group" maxlength="24" list="board-group-list" value="${escHtml(item.group||'')}" placeholder="${escHtml(t('todoGroupPlaceholder'))}">
         <input type="text" id="board-edit-note" maxlength="240" value="${escHtml(item.note||'')}" placeholder="${escHtml(t('todoNotePlaceholder'))}">
+      </div>
+      <div class="board-drawer-row">
+        <select id="board-edit-tier" aria-label="Autonomy tier">
+          <option value=""${!item.tier?' selected':''}>${escHtml(t('boardTierNone'))}</option>
+          <option value="auto"${item.tier==='auto'?' selected':''}>${escHtml(t('boardTierAuto'))}</option>
+          <option value="verify"${item.tier==='verify'?' selected':''}>${escHtml(t('boardTierVerify'))}</option>
+          <option value="human"${item.tier==='human'?' selected':''}>${escHtml(t('boardTierHuman'))}</option>
+        </select>
+        <input type="text" id="board-edit-verify-cmd" maxlength="500" value="${escHtml(item.verifyCmd||'')}" placeholder="${escHtml(t('boardVerifyPlaceholder'))}">
       </div>
       <div class="board-drawer-row">
         <button type="button" class="pill-btn accent" data-card-action="save-edit">${escHtml(t('todoSave'))}</button>
@@ -892,6 +941,7 @@ function renderCardHtml(item,ctx){
       <span class="conv-dot ${isRunning?'running':'idle'}" title="${escHtml(isRunning?t('boardConvRunning'):t('boardConvIdle'))}"></span>
       <select class="card-assignee-select" data-card-assignee aria-label="Assigned conversation">${buildConversationOptionHtml(selectVal,true)}</select>
       ${item.assigneeConversationId?`<button type="button" class="pill-btn" data-card-action="jump" title="${escHtml(t('boardOpenConv'))}">↗ ${escHtml(t('boardJumpCoord'))}</button>`:''}
+      ${st==='review'?`<button type="button" class="pill-btn success" data-card-action="accept">✓ ${escHtml(t('boardAcceptBtn'))}</button>`:''}
       <button type="button" class="pill-btn accent" data-card-action="dispatch">${escHtml(item.dispatchCount>0?t('boardRedispatch'):t('boardDispatch'))}</button>
       <button type="button" class="pill-btn" data-card-action="report">${escHtml(t('boardReportBtn'))}</button>
     </div>
@@ -909,6 +959,27 @@ function renderOverdueSectionHtml(overdueItems,ctx){
     </div>
     ${overdueItems.map(item=>renderCardHtml(item,ctx)).join('')}
   </section>`;
+}
+
+function renderTrashCardHtml(item,today){
+  const st=item.done?'done':(item.status||'todo');
+  const badges=[`<span class="meta-tag">${escHtml(statusLabel(st))}</span>`];
+  if(item.deletedAt)badges.push(`<span class="meta-tag trash-time">${escHtml(t('boardDeletedAt',{time:relTime(item.deletedAt)}))}</span>`);
+  if(item.dueDate)badges.push(`<span class="meta-tag due-date">${escHtml(shortDateMd(item.dueDate,today))}</span>`);
+  if(item.group)badges.push(`<span class="meta-tag">${escHtml(item.group)}</span>`);
+  return `<article class="board-card is-trashed" data-todo-id="${escHtml(item.id)}">
+    <div class="board-card-head">
+      <div class="board-card-title-wrap">
+        <div class="board-card-title">${escHtml(item.title)}</div>
+        <div class="board-card-badges">${badges.join('')}</div>
+      </div>
+    </div>
+    ${item.note?`<p class="board-card-note">${escHtml(item.note)}</p>`:''}
+    <div class="board-assign-row">
+      <button type="button" class="pill-btn accent" data-card-action="restore">↩ ${escHtml(t('boardRestoreBtn'))}</button>
+      <button type="button" class="pill-btn danger" data-card-action="purge">${escHtml(t('boardPurgeBtn'))}</button>
+    </div>
+  </article>`;
 }
 
 // A mutation may rebuild or temporarily filter out the card being edited.
@@ -958,6 +1029,9 @@ function renderBoard(force=false){
   renderCoordinatorBar();
 
   const items=todos.items||[];
+  const trash=Array.isArray(todos.trash)?todos.trash:[];
+  const trashCount=Number.isSafeInteger(todos.trashCount)?todos.trashCount:trash.length;
+  if(statusFilter==='trash'&&trashCount===0)statusFilter='open';
   const events=todos.events||[];
   const counts=todos.statusCounts||{
     todo:items.filter(i=>!i.done&&(i.status||'todo')==='todo').length,
@@ -979,7 +1053,16 @@ function renderBoard(force=false){
   hidden('board-status-filters',boardSub!=='tasks');
   hidden('board-task-list',boardSub!=='tasks');
   hidden('board-feed-list',boardSub!=='feed');
-  hidden('board-clear-done-btn',!(counts.done>0));
+  hidden('board-clear-done-btn',!(counts.done>0&&statusFilter!=='trash'));
+  hidden('board-empty-trash-btn',!(statusFilter==='trash'&&trashCount>0&&boardSub==='tasks'));
+  const autoReadyCount=Number.isSafeInteger(todos.autoReadyCount)
+    ?todos.autoReadyCount
+    :items.filter(i=>!i.done&&(i.status||'todo')==='todo'&&!i.assigneeConversationId&&(i.tier==='auto'||(i.tier==='verify'&&Boolean(i.verifyCmd)))).length;
+  const autoBtn=$('board-dispatch-auto-btn');
+  if(autoBtn){
+    autoBtn.textContent=t('boardDispatchAutoBtn',{n:autoReadyCount});
+    autoBtn.hidden=!(autoReadyCount>0&&boardSub==='tasks'&&statusFilter!=='trash');
+  }
 
   text('bf-open',t('boardFilterOpen',{n:openTotal}));
   text('bf-todo',`${t('boardStatusTodo')}${counts.todo?` (${counts.todo})`:''}`);
@@ -987,6 +1070,8 @@ function renderBoard(force=false){
   text('bf-review',`${t('boardStatusReview')}${counts.review?` (${counts.review})`:''}`);
   text('bf-blocked',`${t('boardStatusBlocked')}${counts.blocked?` (${counts.blocked})`:''}`);
   text('bf-done',`${t('boardStatusDone')}${counts.done?` (${counts.done})`:''}`);
+  text('bf-trash',`${t('boardStatusTrash')}${trashCount?` (${trashCount})`:''}`);
+  hidden('bf-trash',!(trashCount>0||statusFilter==='trash'));
   for(const chip of document.querySelectorAll('[data-status-filter]')){
     chip.setAttribute('aria-pressed',String(chip.dataset.statusFilter===statusFilter));
   }
@@ -1007,7 +1092,7 @@ function renderBoard(force=false){
   if(activeGroup!==null&&!visibleGroups.includes(activeGroup)){groupFilter='all';activeGroup=null;}
   const groupBar=$('board-group-bar');
   if(groupBar){
-    const showGroups=boardSub==='tasks'&&visibleGroups.length>0;
+    const showGroups=boardSub==='tasks'&&statusFilter!=='trash'&&visibleGroups.length>0;
     groupBar.hidden=!showGroups;
     if(showGroups){
       const groupCounts=new Map();
@@ -1047,7 +1132,7 @@ function renderBoard(force=false){
   const matchesSearch=item=>{
     if(!needle)return true;
     const liveTitle=item.assigneeConversationId?(convMap.get(item.assigneeConversationId)?.title||''):'';
-    if([item.id,item.title,item.group,item.note,item.dueDate,item.assigneeTitle,liveTitle].some(v=>String(v||'').toLowerCase().includes(needle)))return true;
+    if([item.id,item.title,item.group,item.note,item.dueDate,item.tier,item.verifyCmd,item.assigneeTitle,liveTitle].some(v=>String(v||'').toLowerCase().includes(needle)))return true;
     return Array.isArray(item.reports)&&item.reports.some(r=>String(r.message||'').toLowerCase().includes(needle)||String(r.author||'').toLowerCase().includes(needle));
   };
 
@@ -1062,11 +1147,19 @@ function renderBoard(force=false){
 
   const convRunSig=conversations.map(c=>`${c.id}:${c.running?1:0}:${c.pinned?1:0}:${c.title}`).join(',');
   const minuteBucket=Math.floor((Date.now()+serverOffset)/60000);
-  const sig=JSON.stringify([todos.revision,today,dateScope,selectedDate,weekMonday,statusFilter,groupFilter,needle,language.language,editingId,dispatchingId,dispatchSpawnMode,reportingId,[...expandedReports],convRunSig,minuteBucket]);
+  const sig=JSON.stringify([todos.revision,today,dateScope,selectedDate,weekMonday,statusFilter,groupFilter,needle,language.language,editingId,dispatchingId,dispatchSpawnMode,reportingId,[...expandedReports],convRunSig,minuteBucket,trashCount]);
   if(!force&&sig===lastBoardSig)return;
   lastBoardSig=sig;
 
   if(!listEl)return;
+  if(statusFilter==='trash'){
+    const trashMatches=trash.filter(matchesSearch);
+    const html=trashMatches.length
+      ?trashMatches.map(item=>renderTrashCardHtml(item,today)).join('')
+      :`<p class="board-empty">${escHtml(t('boardEmptyTrashView'))}</p>`;
+    replaceTaskList(listEl,html);
+    return;
+  }
   const ctx={today,tomorrow:addCalendarDays(today,1),convMap,coordSet:Boolean(todos.coordinator?.conversationId)};
   const overdueMatches=statusFilter==='done'
     ?[]
@@ -1190,6 +1283,11 @@ function renderFeed(events,force=false){
     assign:t('boardEventAssign'),
     status:t('boardEventStatus'),
     coordinator:t('boardEventCoordinator'),
+    verify:t('boardEventVerify'),
+    accept:t('boardEventAccept'),
+    delete:t('boardEventDelete'),
+    restore:t('boardEventRestore'),
+    purge:t('boardEventPurge'),
   }[type]||type);
   feedEl.innerHTML=events.map(ev=>{
     const convId=ev.toConversationId||ev.fromConversationId;
@@ -1302,18 +1400,20 @@ $('board-prio-btn')?.addEventListener('click',()=>{
   syncDraftPriorityButton(true);
 });
 async function submitComposeTodo(){
-  const titleInput=$('board-title-input'),groupInput=$('board-group-input'),assigneeSel=$('board-assignee-input'),dueInput=$('board-due-input');
+  const titleInput=$('board-title-input'),groupInput=$('board-group-input'),assigneeSel=$('board-assignee-input'),dueInput=$('board-due-input'),tierSel=$('board-tier-input');
   const title=(titleInput?.value||'').trim();
   if(!title){titleInput?.focus();return;}
   const assigneeId=assigneeSel?.value||'';
   const conv=conversations.find(c=>c.id===assigneeId);
   const dueDate=(dueInput?.value||'').trim()||null;
+  const tier=(tierSel?.value||'').trim()||null;
   const res=await runTodoMutation({
     action:'add',
     title,
     group:(groupInput?.value||'').trim(),
     dueDate,
     priority:draftPriority,
+    tier,
     source:'manual',
     conversationId:currentConvId(),
     assigneeConversationId:assigneeId||null,
@@ -1321,6 +1421,7 @@ async function submitComposeTodo(){
   });
   if(res){
     if(titleInput){titleInput.value='';titleInput.focus();}
+    if(tierSel)tierSel.value='';
     draftPriority='normal';
     syncDraftPriorityButton(false);
     if(dueDate&&dateScope==='day'&&dueDate!==selectedDate){
@@ -1385,6 +1486,30 @@ $('board-group-bar')?.addEventListener('click',(e)=>{
 $('board-clear-done-btn')?.addEventListener('click',()=>{
   editingId=null;dispatchingId=null;reportingId=null;
   void runTodoMutation({action:'clearCompleted'});
+});
+$('board-empty-trash-btn')?.addEventListener('click',async()=>{
+  editingId=null;dispatchingId=null;reportingId=null;
+  const res=await runTodoMutation({action:'emptyTrash',conversationId:currentConvId()});
+  if(res)showBanner(t('boardEmptyTrashToast'),false,2400);
+});
+$('board-dispatch-auto-btn')?.addEventListener('click',async()=>{
+  const btn=$('board-dispatch-auto-btn');
+  if(!btn||btn.disabled||boardBusy)return;
+  btn.disabled=true;
+  try{
+    const out=await postJson('/api/board/dispatch-auto',{
+      fromConversationId:currentConvId(),
+      language:language.language,
+    });
+    if(out.todos)applyTodosSnapshot(out.todos);
+    if(Array.isArray(out.conversations)&&out.conversationsAvailable!==false){conversations=out.conversations;conversationsAvailable=true;}
+    renderBoard(true);
+    showBanner(t('boardDispatchAutoSent',{n:out.dispatchedCount||0}),false,3000);
+  }catch(err){
+    showBanner(err?.message||t('boardActionFailed'),true,4000);
+  }finally{
+    btn.disabled=false;
+  }
 });
 
 function findCardEl(todoId){
@@ -1577,7 +1702,26 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
     if(editingId===id)editingId=null;
     if(dispatchingId===id)dispatchingId=null;
     if(reportingId===id)reportingId=null;
-    await runTodoMutation({action:'delete',id});
+    const deletedTitle=item?Array.from(item.title).slice(0,22).join('')+(Array.from(item.title).length>22?'…':''):id;
+    const res=await runTodoMutation({action:'delete',id,conversationId:currentConvId()});
+    if(res){
+      showBanner(t('boardMovedToTrash',{title:deletedTitle}),false,6000,{
+        label:`↩ ${t('boardUndoBtn')}`,
+        onClick:async()=>{
+          const restored=await runTodoMutation({action:'restore',id,conversationId:currentConvId()});
+          if(restored)showBanner(t('boardRestoredToast'),false,2400);
+        },
+      });
+    }
+    return;
+  }
+  if(action==='restore'){
+    const res=await runTodoMutation({action:'restore',id,conversationId:currentConvId()});
+    if(res)showBanner(t('boardRestoredToast'),false,2400);
+    return;
+  }
+  if(action==='purge'){
+    await runTodoMutation({action:'purge',id,conversationId:currentConvId()});
     return;
   }
   if(action==='edit'){
@@ -1603,8 +1747,29 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
       group:($('board-edit-group')?.value||'').trim(),
       note:($('board-edit-note')?.value||'').trim(),
       dueDate:($('board-edit-due')?.value||'').trim()||null,
+      tier:($('board-edit-tier')?.value||'').trim()||null,
+      verifyCmd:($('board-edit-verify-cmd')?.value||'').trim(),
     });
     if(res){editingId=null;renderBoard(true);}
+    return;
+  }
+  if(action==='accept'){
+    if(actionBtn.disabled||boardBusy)return;
+    actionBtn.disabled=true;
+    try{
+      const out=await postJson('/api/board/accept',{
+        todoId:id,
+        archive:true,
+        conversationId:currentConvId(),
+      });
+      if(out.todos)applyTodosSnapshot(out.todos);
+      if(Array.isArray(out.conversations)&&out.conversationsAvailable!==false){conversations=out.conversations;conversationsAvailable=true;}
+      renderBoard(true);
+      showBanner(t(out.archived?'boardAcceptedArchivedToast':'boardAcceptedToast'),false,2800);
+    }catch(err){
+      showBanner(err?.message||t('boardActionFailed'),true,4000);
+      actionBtn.disabled=false;
+    }
     return;
   }
   if(action==='jump'){
@@ -1656,7 +1821,7 @@ $('board-task-list')?.addEventListener('click',async(e)=>{
     try{
       const out=await postJson('/api/board/dispatch',payload);
       if(out.todos)applyTodosSnapshot(out.todos);
-      if(Array.isArray(out.conversations))conversations=out.conversations;
+      if(Array.isArray(out.conversations)&&out.conversationsAvailable!==false){conversations=out.conversations;conversationsAvailable=true;}
       const finished=dispatchingId===id&&dispatchSnapshot===before;
       if(finished){dispatchingId=null;dispatchSpawnMode=false;}
       renderBoard(finished);
@@ -1770,7 +1935,7 @@ async function refreshBoard(force){
     if(!res.ok)return;
     const data=await res.json();
     if(data?.todos&&!data.todos.error)applyTodosSnapshot(data.todos);
-    if(Array.isArray(data?.conversations))conversations=data.conversations;
+    if(Array.isArray(data?.conversations)&&(data?.conversationsAvailable!==false||!conversations.length))conversations=data.conversations;
     conversationsAvailable=Boolean(data?.conversationsAvailable);
     // A forced network refresh must still respect an open drawer and its selection.
     renderBoard();

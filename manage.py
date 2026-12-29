@@ -29,7 +29,7 @@ SETTINGS = _paths['settings']
 APP = _paths['app']
 PROFILE = _paths['profile']
 BACKUPS = _paths['backups']
-RUNTIME_FILES = ('assets', 'compat', 'sidecars', 'hooks', 'hooks.json', 'rules', 'plugin.json')
+RUNTIME_FILES = ('assets', 'compat', 'sidecars', 'hooks', 'hooks.json', 'rules', 'plugin.json', 'manage.py', 'README.md')
 DIST_FILES = ('plugin.json', 'assets', 'sidecars', 'compat', 'hooks', 'hooks.json', 'rules', 'cli', 'ide', 'manage.py', 'install.ps1',
               'uninstall.ps1', 'install.sh', 'uninstall.sh', 'README.md', 'LICENSE', 'CHANGELOG.md', 'COMPATIBILITY.md', 'docs', 'package.json',
               '.gitignore', '.gitattributes', 'tests', 'tools', 'GITHUB_RELEASE.md', 'README.zh-CN.md')

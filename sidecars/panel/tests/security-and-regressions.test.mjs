@@ -342,3 +342,105 @@ test('AntigravityClient reports restarted 2.34.0+ backend without requiring lang
   });
   await assert.rejects(client.discover(), /Antigravity 后台已重启，等待新 Sidecar 接管/);
 });
+
+test('lifecycle-hook PreToolUse and Stop guardrails enforce quote-aware command rules, coordinator pure-router, and single-shot worker accountability', async t => {
+  const scratchDir = await makeTempDir(t);
+  const coordId = '11111111-1111-1111-1111-111111111111';
+  const workerId = '22222222-2222-2222-2222-222222222222';
+  const settings = {
+    enabled: true,
+    guardrails: {
+      enabled: true,
+      coordinatorPureRouter: true,
+      enforceAssignedTaskReport: true,
+      ephemeralHandoffCheck: true,
+      blockedCommandRules: [
+        {
+          id: 'ban-claude-pool',
+          pattern: '^(?:\\S+/)?agy\\b(?:[^"\'\\n]|"[^"]*"|\'[^\']*\')*?\\s--model(?:=|\\s+)["\']?claude',
+          flags: 'i',
+          matchQuoted: true,
+          reason: 'Blocked shared Claude pool',
+        },
+      ],
+    },
+  };
+  const todos = {
+    coordinator: { conversationId: coordId, title: '总控' },
+    items: [
+      {
+        id: 'job12345',
+        title: '修复脚本',
+        done: false,
+        status: 'in_progress',
+        verifyCmd: 'pytest -q',
+        assigneeConversationId: workerId,
+        dispatchedAt: '2026-12-28T06:00:00.000Z',
+        reports: [],
+      },
+    ],
+  };
+
+  // PreToolUse: blocks multiline/path/quoted/backtick/env-wrapped agy --model claude,
+  // while ALLOWING Carbon review prompt mentioning "agy --model claude" and git commit messages!
+  for (const badCmd of [
+    '/usr/local/bin/agy \\\n --model claude-sonnet -p "x"',
+    'agy --mode plan --model "claude-opus-4" -p "review"',
+    'env -i agy --model=\'claude-sonnet-4\' -p "review"',
+    'echo `agy --model claude-sonnet`',
+    'echo "$(agy --model claude-sonnet)"',
+  ]) {
+    assert.equal(
+      lifecycleHook.evaluatePreToolUse({ conversationId: workerId, toolCall: { name: 'run_command', args: { CommandLine: badCmd } } }, { settings, todos }).decision,
+      'deny',
+      badCmd
+    );
+  }
+  for (const goodCmd of [
+    'git commit -m "ban agy --model claude"',
+    'agy --mode plan --model gemini-4-carbon-high -p "确认已拦截 agy --model claude-sonnet 调用"',
+  ]) {
+    assert.equal(
+      lifecycleHook.evaluatePreToolUse({ conversationId: workerId, toolCall: { name: 'run_command', args: { CommandLine: goodCmd } } }, { settings, todos }).decision,
+      'allow',
+      goodCmd
+    );
+  }
+
+  // PreToolUse: coordinatorPureRouter blocks git -C dir push, command substitution "$(ssh ...)" & ssh on coordId, allows on workerId
+  for (const cmd of ['ssh prod uptime', 'echo "$(ssh prod uptime)"', 'git -C /repo push origin main', '(cd /repo && gh pr create --fill)']) {
+    assert.equal(
+      lifecycleHook.evaluatePreToolUse({ conversationId: coordId, toolCall: { name: 'run_command', args: { CommandLine: cmd } } }, { settings, todos }).decision,
+      'deny',
+      cmd
+    );
+    assert.equal(
+      lifecycleHook.evaluatePreToolUse({ conversationId: workerId, toolCall: { name: 'run_command', args: { CommandLine: cmd } } }, { settings, todos }).decision,
+      'allow',
+      cmd
+    );
+  }
+
+  // Stop: never blocks when fullyIdle === false (waiting on background tasks/subagents)
+  assert.equal(
+    lifecycleHook.evaluateStop(
+      { conversationId: workerId, terminationReason: 'NO_TOOL_CALL', continuationActive: false, fullyIdle: false },
+      { settings, todos, scratchDir }
+    ).decision,
+    ''
+  );
+
+  // Stop: reminds worker ONCE per (item.id, dispatchedAt) if it stopped without calling todo-cli.py report
+  const firstStop = lifecycleHook.evaluateStop(
+    { conversationId: workerId, terminationReason: 'NO_TOOL_CALL', continuationActive: false, fullyIdle: true },
+    { settings, todos, scratchDir }
+  );
+  assert.equal(firstStop.decision, 'continue');
+  assert.match(firstStop.reason, /job12345/);
+
+  const secondStop = lifecycleHook.evaluateStop(
+    { conversationId: workerId, terminationReason: 'NO_TOOL_CALL', continuationActive: false, fullyIdle: true },
+    { settings, todos, scratchDir }
+  );
+  assert.equal(secondStop.decision, '', 'Idempotency stamp prevents repeated Stop reminders for the same dispatch');
+});
